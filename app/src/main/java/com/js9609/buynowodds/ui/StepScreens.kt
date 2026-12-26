@@ -9,22 +9,31 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.consumeWindowInsets
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
@@ -39,6 +48,7 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -46,7 +56,9 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -56,6 +68,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
@@ -78,14 +92,18 @@ import com.js9609.buynowodds.domain.HorizonStats
 import com.js9609.buynowodds.domain.MarketState
 import com.js9609.buynowodds.domain.MatchMode
 import com.js9609.buynowodds.domain.SampleDay
+import com.js9609.buynowodds.ui.ResultFormatters.EDGE_THRESHOLD_PP
 import com.js9609.buynowodds.ui.ResultFormatters.buildShareText
 import com.js9609.buynowodds.ui.ResultFormatters.buildTakeawaySentence
+import com.js9609.buynowodds.ui.ResultFormatters.formatEdgePp
 import com.js9609.buynowodds.ui.ResultFormatters.formatMonths
+import com.js9609.buynowodds.ui.ResultFormatters.formatMonthsShort
 import com.js9609.buynowodds.ui.ResultFormatters.formatNum
 import com.js9609.buynowodds.ui.ResultFormatters.formatPct0
 import com.js9609.buynowodds.ui.ResultFormatters.formatPct1
 import com.js9609.buynowodds.ui.ResultFormatters.formatPrice
 import com.js9609.buynowodds.ui.ResultFormatters.formatSignedPct
+import com.js9609.buynowodds.ui.ResultFormatters.formatTargetPct
 import java.util.Locale
 import kotlin.math.abs
 
@@ -99,9 +117,7 @@ fun BuyNowOddsApp(
             StepIndicatorBar(
                 current = state.step,
                 canGoConfig = state.selectedSymbol != null,
-                canGoResult = state.selectedSymbol != null &&
-                    (state.analysis != null || state.history != null) &&
-                    state.customTargetError == null,
+                canGoResult = state.selectedSymbol != null && state.canSubmitTarget,
                 onSelectStep = vm::goToStep,
             )
         },
@@ -134,7 +150,7 @@ private fun StepIndicatorBar(
             modifier = Modifier
                 .fillMaxWidth()
                 .statusBarsPadding()
-                .padding(horizontal = 16.dp, vertical = 12.dp),
+                .padding(horizontal = 16.dp, vertical = 10.dp),
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -147,9 +163,11 @@ private fun StepIndicatorBar(
                     fontWeight = FontWeight.Bold,
                 )
                 Text(
-                    text = "이평선 · RSI 확률",
+                    text = "비슷한 과거 날의 수익 확률",
                     style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
             Spacer(Modifier.height(8.dp))
@@ -171,11 +189,12 @@ private fun StepIndicatorBar(
                     Box(
                         modifier = Modifier
                             .weight(1f)
+                            .heightIn(min = 38.dp)
                             .alpha(if (active || enabled) 1f else 0.45f)
                             .clip(RoundedCornerShape(8.dp))
                             .background(bg)
                             .clickable(enabled = enabled && !active) { onSelectStep(step) }
-                            .padding(vertical = 6.dp),
+                            .padding(vertical = 8.dp),
                         contentAlignment = Alignment.Center,
                     ) {
                         Text(
@@ -183,6 +202,7 @@ private fun StepIndicatorBar(
                             style = MaterialTheme.typography.labelMedium,
                             fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
                             color = fg,
+                            maxLines = 1,
                         )
                     }
                 }
@@ -198,11 +218,14 @@ private fun SymbolSelectScreen(state: UiState, vm: MainViewModel) {
     val trimmed = state.query.trim()
     val isSixDigit = SymbolCatalog.isSixDigitKrCode(trimmed)
     val isTicker = SymbolCatalog.isTickerLike(trimmed)
+    val recentExcludingFavorites = remember(state.recentSymbols, state.favoriteSymbols) {
+        state.recentSymbols.filterNot { state.isFavorite(it.symbol) }
+    }
 
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .padding(horizontal = 16.dp, vertical = 12.dp),
+            .padding(horizontal = 16.dp, vertical = 10.dp),
     ) {
         Text(
             text = "어떤 종목을 볼까요?",
@@ -215,12 +238,36 @@ private fun SymbolSelectScreen(state: UiState, vm: MainViewModel) {
             onValueChange = vm::onQueryChange,
             modifier = Modifier.fillMaxWidth(),
             singleLine = true,
-            placeholder = { Text("삼성전자, 슈드, AAPL, BTC-USD, 005930") },
+            placeholder = {
+                Text(
+                    text = "종목명, 티커, 6자리 코드 (예: 삼성전자, AAPL)",
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            },
             trailingIcon = {
-                if (state.searching) {
-                    CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
-                } else if (state.query.isNotEmpty()) {
-                    TextButton(onClick = { vm.onQueryChange("") }) { Text("지움") }
+                if (state.searching || state.query.isNotEmpty()) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        if (state.searching) {
+                            CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                        }
+                        if (state.query.isNotEmpty()) {
+                            Box(
+                                modifier = Modifier
+                                    .size(48.dp)
+                                    .clip(RoundedCornerShape(24.dp))
+                                    .clickable { vm.onQueryChange("") }
+                                    .semantics { contentDescription = "검색어 지우기" },
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = "✕",
+                                    fontSize = 16.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
+                    }
                 }
             },
             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
@@ -237,13 +284,13 @@ private fun SymbolSelectScreen(state: UiState, vm: MainViewModel) {
         LazyColumn(
             modifier = Modifier.weight(1f),
             verticalArrangement = Arrangement.spacedBy(6.dp),
+            contentPadding = PaddingValues(bottom = 16.dp),
         ) {
-            // 즐겨찾기·최근 종목·시장 필터를 스크롤 가능한 상단 항목으로 배치해 작은 화면에서도 목록 가시영역 확보
             if (state.favoriteSymbols.isNotEmpty() && state.query.isBlank()) {
                 item(key = "favorites_section") {
                     Column(modifier = Modifier.padding(bottom = 6.dp)) {
                         Text(
-                            text = "★ 즐겨찾기 · 1탭 바로 결과 (${formatMonths(state.months)} · ${formatSignedPct(state.targetPct)})",
+                            text = "★ 즐겨찾기 · 1탭 바로 결과 (${formatMonthsShort(state.months)} · ${formatTargetPct(state.targetPct)})",
                             style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.primary,
                             fontWeight = FontWeight.SemiBold,
@@ -264,6 +311,7 @@ private fun SymbolSelectScreen(state: UiState, vm: MainViewModel) {
                                         Text(
                                             text = "★ ${if (item.name == item.symbol) item.symbol else item.name} →",
                                             fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1,
                                         )
                                     },
                                     colors = AssistChipDefaults.assistChipColors(
@@ -277,7 +325,7 @@ private fun SymbolSelectScreen(state: UiState, vm: MainViewModel) {
                 }
             }
 
-            if (state.recentSymbols.isNotEmpty() && state.query.isBlank()) {
+            if (recentExcludingFavorites.isNotEmpty() && state.query.isBlank()) {
                 item(key = "recent_section") {
                     Column(modifier = Modifier.padding(bottom = 6.dp)) {
                         Text(
@@ -290,7 +338,7 @@ private fun SymbolSelectScreen(state: UiState, vm: MainViewModel) {
                             modifier = Modifier.horizontalScroll(rememberScrollState()),
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            state.recentSymbols.forEach { item ->
+                            recentExcludingFavorites.forEach { item ->
                                 AssistChip(
                                     onClick = {
                                         keyboard?.hide()
@@ -298,7 +346,11 @@ private fun SymbolSelectScreen(state: UiState, vm: MainViewModel) {
                                         vm.selectSymbol(item)
                                     },
                                     label = {
-                                        Text(if (item.name == item.symbol) item.symbol else "${item.name} (${item.symbol})")
+                                        Text(
+                                            text = if (item.name == item.symbol) item.symbol else item.name,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
                                     },
                                 )
                             }
@@ -329,6 +381,35 @@ private fun SymbolSelectScreen(state: UiState, vm: MainViewModel) {
                 }
             }
 
+            // 시장 필터 때문에 검색 결과가 숨겨진 경우 1탭 해제 배너 제공
+            if (trimmed.isNotEmpty() && state.selectedMarket != null &&
+                state.rawSearchResults.isNotEmpty() && state.searchResults.isEmpty()
+            ) {
+                item(key = "filter_hidden_hint") {
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(10.dp),
+                        color = MaterialTheme.colorScheme.secondaryContainer,
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = "현재 '${state.selectedMarket.label}' 필터가 켜져 있어요 (${state.rawSearchResults.size}건 숨김).",
+                                modifier = Modifier.weight(1f),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                            )
+                            TextButton(onClick = { vm.onMarketFilter(null) }) {
+                                Text("전체에서 보기", fontWeight = FontWeight.Bold)
+                            }
+                        }
+                    }
+                }
+            }
+
             items(state.searchResults, key = { it.symbol }) { item ->
                 SymbolRow(
                     item = item,
@@ -351,6 +432,7 @@ private fun SymbolSelectScreen(state: UiState, vm: MainViewModel) {
                             label = "코스피 '$ks' 티커로 바로 분석 →",
                             onClick = {
                                 keyboard?.hide()
+                                focusManager.clearFocus()
                                 vm.selectRawTicker(ks)
                             },
                         )
@@ -362,6 +444,7 @@ private fun SymbolSelectScreen(state: UiState, vm: MainViewModel) {
                             label = "코스닥 '$kq' 티커로 바로 분석 →",
                             onClick = {
                                 keyboard?.hide()
+                                focusManager.clearFocus()
                                 vm.selectRawTicker(kq)
                             },
                         )
@@ -376,12 +459,15 @@ private fun SymbolSelectScreen(state: UiState, vm: MainViewModel) {
                             label = "'$normalized' 티커로 바로 분석하기 →",
                             onClick = {
                                 keyboard?.hide()
+                                focusManager.clearFocus()
                                 vm.selectRawTicker(normalized)
                             },
                         )
                     }
                 }
-            } else if (trimmed.isNotEmpty() && state.searchResults.isEmpty() && !state.searching) {
+            } else if (trimmed.isNotEmpty() && state.searchResults.isEmpty() &&
+                state.rawSearchResults.isEmpty() && !state.searching
+            ) {
                 item(key = "empty_hint") {
                     Surface(
                         modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
@@ -436,12 +522,13 @@ private fun SymbolRow(
             .fillMaxWidth()
             .clickable(onClick = onClick),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.45f)),
         elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(start = 14.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
+                .padding(start = 14.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Column(modifier = Modifier.weight(1f)) {
@@ -486,7 +573,7 @@ private fun FavoriteStarButton(
 ) {
     Box(
         modifier = Modifier
-            .size(44.dp)
+            .size(48.dp)
             .clip(RoundedCornerShape(8.dp))
             .clickable(onClick = onClick)
             .semantics {
@@ -496,7 +583,7 @@ private fun FavoriteStarButton(
     ) {
         Text(
             text = if (isFavorite) "★" else "☆",
-            fontSize = 21.sp,
+            fontSize = 22.sp,
             color = tint,
         )
     }
@@ -510,144 +597,208 @@ private fun ConfigScreen(state: UiState, vm: MainViewModel) {
     val focusManager = LocalFocusManager.current
     val isFav = state.isFavorite(symbol.symbol)
 
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(18.dp),
-    ) {
-        Card(
-            modifier = Modifier.fillMaxWidth(),
-            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer),
+    // 본문만 스크롤하고 주 CTA 버튼을 하단 엄지 영역에 고정해 작은 화면·큰 글꼴에서도 즉시 탭 가능
+    Column(modifier = Modifier.fillMaxSize()) {
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .verticalScroll(rememberScrollState())
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(18.dp),
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth().padding(start = 14.dp, end = 6.dp, top = 10.dp, bottom = 10.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer),
             ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = symbol.name,
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.Bold,
-                        color = MaterialTheme.colorScheme.onPrimaryContainer,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Text(
-                        text = buildString {
-                            append(symbol.symbol)
-                            if (state.loadingHistory) append(" · 데이터 불러오는 중...")
-                            else if (state.history != null) append(" · 과거 데이터 준비됨")
-                        },
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f),
-                    )
-                }
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    FavoriteStarButton(
-                        isFavorite = isFav,
-                        itemName = symbol.name,
-                        onClick = { vm.toggleFavorite(symbol) },
-                        tint = MaterialTheme.colorScheme.onPrimaryContainer,
-                    )
-                    TextButton(onClick = { vm.goToStep(Step.SYMBOL) }) {
-                        Text("변경")
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(start = 14.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = symbol.name,
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            text = buildString {
+                                append(symbol.symbol)
+                                if (state.loadingHistory) append(" · 데이터 불러오는 중...")
+                                else if (state.history != null) append(" · 과거 데이터 준비됨")
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f),
+                        )
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        FavoriteStarButton(
+                            isFavorite = isFav,
+                            itemName = symbol.name,
+                            onClick = { vm.toggleFavorite(symbol) },
+                            tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                        )
+                        TextButton(
+                            onClick = { vm.goToStep(Step.SYMBOL) },
+                            colors = ButtonDefaults.textButtonColors(
+                                contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                            ),
+                        ) {
+                            Text("변경", fontWeight = FontWeight.SemiBold)
+                        }
                     }
                 }
             }
-        }
 
-        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text(
-                text = "얼마 동안의 과거 데이터를 볼까요?",
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.SemiBold,
-            )
-            Text(
-                text = "선택한 기간 안에서 오늘과 비슷한 날만 찾습니다.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
-                Presets.months.forEach { m ->
-                    FilterChip(
-                        selected = state.months == m,
-                        onClick = { vm.selectMonths(m) },
-                        label = { Text(formatMonths(m)) },
-                    )
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = "얼마 동안의 과거 데이터를 볼까요?",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Text(
+                    text = "선택한 기간 안에서 오늘과 비슷한 날만 찾아요.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Presets.months.forEach { m ->
+                        FilterChip(
+                            selected = state.months == m,
+                            onClick = { vm.selectMonths(m) },
+                            label = { Text(formatMonths(m)) },
+                        )
+                    }
                 }
             }
-        }
 
-        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text(
-                text = "목표 수익률은 몇 %인가요?",
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.SemiBold,
-            )
-            FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
-                Presets.targets.forEach { t ->
-                    val selected = state.customTargetInput.isEmpty() && abs(state.targetPct - t) < 1e-6
-                    FilterChip(
-                        selected = selected,
-                        onClick = {
-                            keyboard?.hide()
-                            focusManager.clearFocus()
-                            vm.selectTargetPreset(t)
-                        },
-                        label = { Text("+${formatNum(t)}%") },
-                    )
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = "목표 수익률은 몇 %인가요?",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Presets.targets.forEach { t ->
+                        val selected = state.customTargetInput.isEmpty() && abs(state.targetPct - t) < 1e-6
+                        FilterChip(
+                            selected = selected,
+                            onClick = {
+                                keyboard?.hide()
+                                focusManager.clearFocus()
+                                vm.selectTargetPreset(t)
+                            },
+                            label = { Text("+${formatNum(t)}%") },
+                        )
+                    }
                 }
-            }
-            OutlinedTextField(
-                value = state.customTargetInput,
-                onValueChange = vm::onCustomTargetChange,
-                modifier = Modifier.fillMaxWidth(),
-                singleLine = true,
-                label = { Text("직접 입력 (%)") },
-                placeholder = { Text("예: 7.5 또는 -5") },
-                isError = state.customTargetError != null,
-                supportingText = state.customTargetError?.let { err -> { Text(err) } },
-                keyboardOptions = KeyboardOptions(
-                    keyboardType = KeyboardType.Text,
-                    imeAction = ImeAction.Done,
-                ),
-                keyboardActions = KeyboardActions(
+                CustomTargetTextField(
+                    value = state.customTargetInput,
+                    error = state.customTargetError,
+                    incomplete = state.isCustomTargetIncomplete,
+                    onValueChange = vm::onCustomTargetChange,
+                    onToggleSign = vm::toggleCustomTargetSign,
                     onDone = {
                         keyboard?.hide()
                         focusManager.clearFocus()
-                        if (state.customTargetError == null) vm.calculate()
+                        if (state.canSubmitTarget) vm.calculate()
                     },
-                ),
-            )
+                )
+            }
         }
 
-        Spacer(Modifier.height(4.dp))
-        Button(
-            onClick = {
-                keyboard?.hide()
-                focusManager.clearFocus()
-                vm.calculate()
-            },
-            enabled = state.customTargetError == null,
-            modifier = Modifier.fillMaxWidth().height(52.dp),
-            shape = RoundedCornerShape(12.dp),
-        ) {
-            Text(
-                text = "${formatMonths(state.months)} · 목표 ${formatSignedPct(state.targetPct)} 확률 보기",
-                style = MaterialTheme.typography.titleSmall,
-                fontWeight = FontWeight.Bold,
-            )
+        Surface(tonalElevation = 3.dp, shadowElevation = 4.dp) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
+            ) {
+                Button(
+                    onClick = {
+                        keyboard?.hide()
+                        focusManager.clearFocus()
+                        vm.calculate()
+                    },
+                    enabled = state.canSubmitTarget,
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp),
+                    shape = RoundedCornerShape(12.dp),
+                ) {
+                    Text(
+                        text = "${formatMonthsShort(state.months)} · 목표 ${formatTargetPct(state.targetPct)} 확률 보기",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                    )
+                }
+            }
         }
     }
+}
+
+@Composable
+private fun CustomTargetTextField(
+    value: String,
+    error: String?,
+    incomplete: Boolean,
+    onValueChange: (String) -> Unit,
+    onToggleSign: () -> Unit,
+    onDone: () -> Unit,
+    modifier: Modifier = Modifier,
+    showApplyButton: Boolean = false,
+    canApply: Boolean = true,
+) {
+    OutlinedTextField(
+        value = value,
+        onValueChange = onValueChange,
+        modifier = modifier.fillMaxWidth(),
+        singleLine = true,
+        label = { Text("직접 입력 (%)") },
+        placeholder = { Text("예: 7.5 (음수는 ± 버튼)") },
+        isError = error != null,
+        supportingText = when {
+            error != null -> ({ Text(error) })
+            incomplete -> ({ Text("숫자를 마저 입력해 주세요") })
+            else -> null
+        },
+        leadingIcon = {
+            Box(
+                modifier = Modifier
+                    .size(48.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable(onClick = onToggleSign)
+                    .semantics { contentDescription = "플러스 마이너스 부호 전환" },
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = "±",
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+            }
+        },
+        trailingIcon = if (showApplyButton) {
+            {
+                TextButton(onClick = onDone, enabled = canApply) {
+                    Text("적용", fontWeight = FontWeight.Bold)
+                }
+            }
+        } else null,
+        // 숫자 키패드를 바로 띄우고 음수는 좌측 ± 버튼으로 전환해 한글 자판 마찰 제거
+        keyboardOptions = KeyboardOptions(
+            keyboardType = KeyboardType.Decimal,
+            imeAction = ImeAction.Done,
+        ),
+        keyboardActions = KeyboardActions(onDone = { onDone() }),
+    )
 }
 
 @Composable
@@ -656,90 +807,133 @@ private fun ResultScreen(state: UiState, vm: MainViewModel) {
     val context = LocalContext.current
     val keyboard = LocalSoftwareKeyboardController.current
     val focusManager = LocalFocusManager.current
-    var showCustomTarget by remember { mutableStateOf(false) }
-    val hasCustomActive = state.customTargetInput.isNotEmpty() && state.customTargetError == null
+    var showCustomTarget by remember(symbol.symbol) { mutableStateOf(false) }
+    val customFocusRequester = remember { FocusRequester() }
+    val hasCustomActive = state.customTargetInput.isNotEmpty() && state.canSubmitTarget
     val isFav = state.isFavorite(symbol.symbol)
+
+    val monthListState = rememberLazyListState()
+    val targetListState = rememberLazyListState()
+
+    LaunchedEffect(state.months) {
+        val idx = Presets.months.indexOf(state.months)
+        if (idx >= 0 && monthListState.layoutInfo.visibleItemsInfo.none { it.index == idx }) {
+            monthListState.animateScrollToItem(idx)
+        }
+    }
+    LaunchedEffect(state.targetPct, hasCustomActive) {
+        val idx = if (hasCustomActive) {
+            Presets.targets.size
+        } else {
+            Presets.targets.indexOfFirst { abs(it - state.targetPct) < 1e-6 }
+        }
+        if (idx >= 0 && targetListState.layoutInfo.visibleItemsInfo.none { it.index == idx }) {
+            targetListState.animateScrollToItem(idx)
+        }
+    }
+    LaunchedEffect(showCustomTarget) {
+        if (showCustomTarget) {
+            runCatching { customFocusRequester.requestFocus() }
+        }
+    }
 
     Column(
         modifier = Modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
-            .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+            .padding(horizontal = 16.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = symbol.name,
-                        style = MaterialTheme.typography.titleLarge,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Text(
-                        text = buildString {
-                            append(symbol.symbol)
-                            state.analysis?.let {
-                                append(" · ")
-                                append(formatPrice(it.today.close, symbol.market))
-                            }
-                        },
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-                FavoriteStarButton(
-                    isFavorite = isFav,
-                    itemName = symbol.name,
-                    onClick = { vm.toggleFavorite(symbol) },
+        // 슬림 1줄 종목 헤더 (종목 변경은 상단 1. 종목 탭으로 통합해 첫 화면 세로 공간 확보)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = symbol.name,
+                    style = MaterialTheme.typography.titleLarge,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = buildString {
+                        append(symbol.symbol)
+                        state.analysis?.let {
+                            append(" · ")
+                            append(formatPrice(it.today.close, symbol.market))
+                        }
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            FavoriteStarButton(
+                isFavorite = isFav,
+                itemName = symbol.name,
+                onClick = { vm.toggleFavorite(symbol) },
+            )
+            Box(
+                modifier = Modifier
+                    .size(48.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable(enabled = !state.loadingHistory) { vm.refresh() }
+                    .semantics { contentDescription = "시세 새로고침" },
+                contentAlignment = Alignment.Center,
             ) {
-                TextButton(onClick = { vm.goToStep(Step.SYMBOL) }) { Text("종목 변경") }
-                TextButton(onClick = vm::refresh, enabled = !state.loadingHistory) { Text("새로고침") }
-                if (state.analysis != null) {
-                    TextButton(
-                        onClick = {
-                            val text = buildShareText(symbol, state.analysis)
-                            val sendIntent = Intent(Intent.ACTION_SEND).apply {
-                                type = "text/plain"
-                                putExtra(Intent.EXTRA_TEXT, text)
-                            }
-                            runCatching {
-                                context.startActivity(Intent.createChooser(sendIntent, "확률 결과 공유"))
-                            }
-                        },
-                    ) { Text("결과 공유") }
-                }
+                Text(
+                    text = "↻",
+                    fontSize = 21.sp,
+                    color = if (state.loadingHistory) MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f)
+                    else MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            if (state.analysis != null) {
+                TextButton(
+                    onClick = {
+                        val text = buildShareText(symbol, state.analysis)
+                        val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                            type = "text/plain"
+                            putExtra(Intent.EXTRA_TEXT, text)
+                        }
+                        runCatching {
+                            context.startActivity(Intent.createChooser(sendIntent, "확률 결과 공유"))
+                        }
+                    },
+                ) { Text("공유", fontWeight = FontWeight.SemiBold) }
             }
         }
 
-        Row(
-            modifier = Modifier.horizontalScroll(rememberScrollState()),
+        // 이미 결과가 있을 때 새로고침하면 화면을 지우지 않고 얇은 진행 바만 표시
+        if (state.loadingHistory && state.analysis != null) {
+            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+        }
+
+        // 기간 즉시 변경 칩 (자동 스크롤)
+        LazyRow(
+            state = monthListState,
             horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            Presets.months.forEach { m ->
+            itemsIndexed(Presets.months) { _, m ->
                 FilterChip(
                     selected = state.months == m,
                     onClick = { vm.selectMonths(m) },
-                    label = { Text(formatMonths(m)) },
+                    label = { Text(formatMonthsShort(m)) },
                 )
             }
         }
 
-        Row(
-            modifier = Modifier.horizontalScroll(rememberScrollState()),
+        // 목표% 즉시 변경 칩 (자동 스크롤)
+        LazyRow(
+            state = targetListState,
             horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            Presets.targets.forEach { t ->
+            items(Presets.targets) { t ->
                 val selected = state.customTargetInput.isEmpty() && abs(state.targetPct - t) < 1e-6
                 FilterChip(
                     selected = selected,
@@ -749,55 +943,57 @@ private fun ResultScreen(state: UiState, vm: MainViewModel) {
                         focusManager.clearFocus()
                         vm.selectTargetPreset(t)
                     },
-                    label = { Text("목표 +${formatNum(t)}%") },
+                    label = { Text("+${formatNum(t)}%") },
                 )
             }
-            FilterChip(
-                selected = showCustomTarget || hasCustomActive,
-                onClick = {
-                    if (showCustomTarget) {
-                        showCustomTarget = false
-                        keyboard?.hide()
-                        focusManager.clearFocus()
-                        vm.dismissCustomTargetError()
-                    } else {
-                        showCustomTarget = true
-                    }
-                },
-                label = {
-                    Text(
-                        if (hasCustomActive) "직접 (${formatSignedPct(state.targetPct)})" else "직접",
-                    )
-                },
-            )
+            item(key = "custom_target_chip") {
+                FilterChip(
+                    selected = showCustomTarget || hasCustomActive,
+                    onClick = {
+                        if (showCustomTarget) {
+                            showCustomTarget = false
+                            keyboard?.hide()
+                            focusManager.clearFocus()
+                            vm.dismissCustomTargetError()
+                        } else {
+                            showCustomTarget = true
+                        }
+                    },
+                    label = {
+                        Text(
+                            if (hasCustomActive) "직접 (${formatTargetPct(state.targetPct)})" else "직접",
+                        )
+                    },
+                )
+            }
         }
 
         if (showCustomTarget) {
-            OutlinedTextField(
+            CustomTargetTextField(
                 value = state.customTargetInput,
+                error = state.customTargetError,
+                incomplete = state.isCustomTargetIncomplete,
                 onValueChange = vm::onCustomTargetChange,
-                modifier = Modifier.fillMaxWidth(),
-                singleLine = true,
-                label = { Text("목표 수익률 직접 입력 (%)") },
-                placeholder = { Text("예: 7.5 또는 -5") },
-                isError = state.customTargetError != null,
-                supportingText = state.customTargetError?.let { err -> { Text(err) } },
-                keyboardOptions = KeyboardOptions(
-                    keyboardType = KeyboardType.Text,
-                    imeAction = ImeAction.Done,
-                ),
-                keyboardActions = KeyboardActions(
-                    onDone = {
-                        keyboard?.hide()
-                        focusManager.clearFocus()
-                        if (state.customTargetError == null) showCustomTarget = false
-                    },
-                ),
+                onToggleSign = vm::toggleCustomTargetSign,
+                onDone = {
+                    keyboard?.hide()
+                    focusManager.clearFocus()
+                    if (state.canSubmitTarget) {
+                        showCustomTarget = false
+                    } else {
+                        vm.dismissCustomTargetError()
+                    }
+                },
+                modifier = Modifier.focusRequester(customFocusRequester),
+                showApplyButton = true,
+                canApply = state.canSubmitTarget,
             )
         }
 
+        val nextMonths = Presets.nextWiderMonths(state.months)
+
         when {
-            state.loadingHistory -> {
+            state.loadingHistory && state.analysis == null -> {
                 Card(modifier = Modifier.fillMaxWidth()) {
                     Column(
                         modifier = Modifier.fillMaxWidth().padding(32.dp),
@@ -812,12 +1008,14 @@ private fun ResultScreen(state: UiState, vm: MainViewModel) {
             state.errorMessage != null -> {
                 ErrorCard(
                     message = state.errorMessage,
+                    kind = state.errorKind ?: ErrorKind.NETWORK,
+                    nextWiderMonths = nextMonths,
                     onRetry = vm::refresh,
+                    onWidenPeriod = { nextMonths?.let(vm::selectMonths) },
                     onChangeSymbol = { vm.goToStep(Step.SYMBOL) },
                 )
             }
             state.analysis != null -> {
-                val nextMonths = Presets.nextWiderMonths(state.months)
                 AnalysisContent(
                     symbol = symbol,
                     analysis = state.analysis,
@@ -829,6 +1027,7 @@ private fun ResultScreen(state: UiState, vm: MainViewModel) {
         }
 
         DisclaimerBanner()
+        Spacer(Modifier.height(8.dp))
     }
 }
 
@@ -844,20 +1043,23 @@ private fun AnalysisContent(
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
         if (fetch?.stale == true) {
             InfoBanner(
-                text = "네트워크 연결이 원활하지 않아 저장된 캐시 데이터를 표시 중입니다.",
+                text = "네트워크 연결이 원활하지 않아 저장된 캐시 데이터를 보여주고 있어요.",
                 containerColor = oddsColors.warningContainer,
                 contentColor = oddsColors.warning,
             )
         }
 
+        // 첫 화면(fold 위)에서 1주·1달 핵심 확률을 나란히 즉시 비교하는 2열 히어로 카드
+        HeroOddsSummaryCard(analysis = analysis)
+
         Surface(
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(12.dp),
-            color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.6f),
+            color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f),
         ) {
             Text(
                 text = buildTakeawaySentence(analysis),
-                modifier = Modifier.padding(14.dp),
+                modifier = Modifier.padding(12.dp),
                 style = MaterialTheme.typography.bodyMedium,
                 fontWeight = FontWeight.Medium,
                 color = MaterialTheme.colorScheme.onPrimaryContainer,
@@ -865,7 +1067,8 @@ private fun AnalysisContent(
         }
 
         HorizonCard(
-            title = "1주일 뒤 (5거래일)",
+            symbolKey = symbol.symbol,
+            title = "1주일 뒤 상세 (5거래일)",
             market = symbol.market,
             targetPct = analysis.targetPct,
             stats = analysis.week,
@@ -875,7 +1078,8 @@ private fun AnalysisContent(
         )
 
         HorizonCard(
-            title = "1달 뒤 (21거래일)",
+            symbolKey = symbol.symbol,
+            title = "1달 뒤 상세 (21거래일)",
             market = symbol.market,
             targetPct = analysis.targetPct,
             stats = analysis.month,
@@ -889,7 +1093,124 @@ private fun AnalysisContent(
 }
 
 @Composable
+private fun HeroOddsSummaryCard(analysis: Analysis) {
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        elevation = CardDefaults.cardElevation(defaultElevation = 2.dp),
+    ) {
+        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "목표 ${formatTargetPct(analysis.targetPct)} 달성 확률",
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+                Text(
+                    text = "최근 ${formatMonthsShort(analysis.months)} 기준",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            val canWiden = Presets.nextWiderMonths(analysis.months) != null
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.Top,
+            ) {
+                HeroHorizonColumn(
+                    label = "1주일 뒤",
+                    stats = analysis.week,
+                    canWiden = canWiden,
+                    modifier = Modifier.weight(1f),
+                )
+                VerticalDivider(
+                    modifier = Modifier
+                        .height(74.dp)
+                        .padding(horizontal = 10.dp),
+                )
+                HeroHorizonColumn(
+                    label = "1달 뒤",
+                    stats = analysis.month,
+                    canWiden = canWiden,
+                    modifier = Modifier.weight(1f),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun HeroHorizonColumn(
+    label: String,
+    stats: HorizonStats,
+    canWiden: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    val oddsColors = LocalOddsColors.current
+    Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(3.dp)) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            fontWeight = FontWeight.SemiBold,
+        )
+        if (stats.n == 0) {
+            Text(
+                text = "표본 없음",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Text(
+                text = if (canWiden) "기간을 넓혀 보세요" else "비슷한 과거 날 없음",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        } else {
+            Text(
+                text = formatPct1(stats.hitProb * 100),
+                fontSize = 28.sp,
+                fontWeight = FontWeight.ExtraBold,
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            val edgePp = stats.edge?.times(100.0)
+            if (edgePp != null) {
+                val (bg, fg) = edgeBadgeColors(edgePp, oddsColors)
+                Surface(shape = RoundedCornerShape(6.dp), color = bg) {
+                    Text(
+                        text = "평소 ${formatEdgePp(edgePp)}",
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = fg,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+            Text(
+                text = "${stats.hits}/${stats.n}일${if (stats.lowSample) " · 표본 적음" else ""}",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
 private fun HorizonCard(
+    symbolKey: String,
     title: String,
     market: Market,
     targetPct: Double,
@@ -899,12 +1220,12 @@ private fun HorizonCard(
     onWidenPeriod: () -> Unit,
 ) {
     val oddsColors = LocalOddsColors.current
-    var showSamples by remember(stats.horizonDays, stats.n, stats.mode) { mutableStateOf(false) }
-    var visibleCount by remember(stats.horizonDays, stats.n, stats.mode) { mutableIntStateOf(15) }
+    var showSamples by remember(symbolKey, stats.horizonDays, stats.n, stats.mode) { mutableStateOf(false) }
+    var visibleCount by remember(symbolKey, stats.horizonDays, stats.n, stats.mode) { mutableIntStateOf(15) }
 
     Card(
         modifier = Modifier.fillMaxWidth(),
-        elevation = CardDefaults.cardElevation(defaultElevation = 2.dp),
+        elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
     ) {
         Column(
             modifier = Modifier.padding(16.dp),
@@ -917,11 +1238,14 @@ private fun HorizonCard(
             ) {
                 Text(
                     text = title,
+                    modifier = Modifier.weight(1f),
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
                 Text(
-                    text = "목표 ${formatSignedPct(targetPct)}",
+                    text = "목표 ${formatTargetPct(targetPct)}",
                     style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.primary,
                     fontWeight = FontWeight.SemiBold,
@@ -946,15 +1270,15 @@ private fun HorizonCard(
                 return@Column
             }
 
-            Row(
+            FlowRow(
                 modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.Bottom,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                Column(modifier = Modifier.weight(1f)) {
+                Column {
                     Text(
                         text = formatPct1(stats.hitProb * 100),
-                        fontSize = 34.sp,
+                        fontSize = 32.sp,
                         fontWeight = FontWeight.ExtraBold,
                         color = MaterialTheme.colorScheme.onSurface,
                         maxLines = 1,
@@ -967,7 +1291,7 @@ private fun HorizonCard(
                 }
 
                 stats.edge?.let { edge ->
-                    EdgeBadge(edgePctPoints = edge * 100, baselinePct = stats.baselineHitProb * 100)
+                    EdgeBadge(edgePctPoints = edge * 100)
                 }
             }
 
@@ -987,42 +1311,46 @@ private fun HorizonCard(
 
             if (stats.lowSample || stats.clusters <= 3) {
                 val msg = if (stats.lowSample) {
-                    "표본이 적어요 (${stats.n}일, 독립 구간 ${stats.clusters}회). 우연일 수 있으니 기간을 늘려 참고하세요."
+                    "표본이 적어요 (${stats.n}일, 서로 다른 시기 ${stats.clusters}번). 우연일 수 있으니 기간을 늘려 참고하세요."
                 } else {
-                    "연속된 비슷한 날짜가 몰려 있어요 (표본 ${stats.n}일 중 독립 구간 ${stats.clusters}회). 기간을 늘려 확인해 보세요."
+                    "연속된 비슷한 날짜가 몰려 있어요 (표본 ${stats.n}일 중 서로 다른 시기 ${stats.clusters}번). 기간을 늘려 확인해 보세요."
                 }
                 InfoBanner(
                     text = msg,
                     containerColor = oddsColors.warningContainer,
                     contentColor = oddsColors.warning,
+                    actionLabel = nextWiderMonths?.let { "${formatMonthsShort(it)}로 넓혀 보기" },
+                    onAction = if (nextWiderMonths != null) onWidenPeriod else null,
                 )
             }
 
             HorizontalDivider()
 
+            // 큰 글꼴·360dp에서도 여유 있는 2열 보조 지표 그리드
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 MiniMetric("단순 상승", formatPct1(stats.upProb * 100), Modifier.weight(1f))
-                MiniMetric("중간 도달(종가)", formatPct1(stats.touchProb * 100), Modifier.weight(1f))
-                MiniMetric("중앙 수익률", formatSignedPct(stats.median * 100), Modifier.weight(1f))
+                MiniMetric("기간 내 1회 도달(종가)", formatPct1(stats.touchProb * 100), Modifier.weight(1f))
             }
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
             ) {
+                MiniMetric("중앙 수익률", formatSignedPct(stats.median * 100), Modifier.weight(1f))
                 MiniMetric("평균 수익률", formatSignedPct(stats.mean * 100), Modifier.weight(1f))
-                MiniMetric(
-                    "최저 / 최고",
-                    "${formatSignedPct(stats.min * 100)} / ${formatSignedPct(stats.max * 100)}",
-                    Modifier.weight(2f),
-                )
             }
 
+            MiniMetric(
+                label = "최저 / 최고 수익률",
+                value = "${formatSignedPct(stats.min * 100)}  /  ${formatSignedPct(stats.max * 100)}",
+                modifier = Modifier.fillMaxWidth(),
+            )
+
             Text(
-                text = "표본 ${stats.n}일 (독립 구간 ${stats.clusters}회) · 95% 신뢰구간 ${formatPct0(stats.ciLow * 100)}~${formatPct0(stats.ciHigh * 100)}",
+                text = "표본 ${stats.n}일 (서로 다른 시기 ${stats.clusters}번) · 오차범위(95%) ${formatPct0(stats.ciLow * 100)}~${formatPct0(stats.ciHigh * 100)}",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -1031,17 +1359,19 @@ private fun HorizonCard(
                 Surface(
                     modifier = Modifier
                         .fillMaxWidth()
+                        .heightIn(min = 44.dp)
                         .clip(RoundedCornerShape(8.dp))
                         .clickable { showSamples = !showSamples },
                     color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
                 ) {
                     Row(
                         modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text(
                             text = "과거 유사일 내역 ${stats.samples.size}건 (최신순) ${if (showSamples) "접기" else "보기"}",
+                            modifier = Modifier.weight(1f),
                             style = MaterialTheme.typography.labelMedium,
                             fontWeight = FontWeight.SemiBold,
                             color = MaterialTheme.colorScheme.primary,
@@ -1213,30 +1543,23 @@ private fun SampleDayRow(sample: SampleDay, market: Market) {
     }
 }
 
+private fun edgeBadgeColors(edgePctPoints: Double, oddsColors: OddsColorPalette): Pair<Color, Color> = when {
+    edgePctPoints >= EDGE_THRESHOLD_PP -> oddsColors.positiveContainer to oddsColors.positive
+    edgePctPoints <= -EDGE_THRESHOLD_PP -> oddsColors.negativeContainer to oddsColors.negative
+    else -> oddsColors.neutralContainer to oddsColors.neutral
+}
+
 @Composable
-private fun EdgeBadge(edgePctPoints: Double, baselinePct: Double) {
+private fun EdgeBadge(edgePctPoints: Double) {
     val oddsColors = LocalOddsColors.current
-    val (bg, fg) = when {
-        edgePctPoints >= 2.0 -> oddsColors.positiveContainer to oddsColors.positive
-        edgePctPoints <= -2.0 -> oddsColors.negativeContainer to oddsColors.negative
-        else -> oddsColors.neutralContainer to oddsColors.neutral
-    }
-    Column(horizontalAlignment = Alignment.End) {
-        Surface(shape = RoundedCornerShape(8.dp), color = bg) {
-            Text(
-                text = "평소보다 ${if (edgePctPoints >= 0) "+" else ""}${String.format(Locale.US, "%.1f", edgePctPoints)}%p",
-                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-                style = MaterialTheme.typography.labelMedium,
-                fontWeight = FontWeight.Bold,
-                color = fg,
-                maxLines = 1,
-            )
-        }
-        Spacer(Modifier.height(2.dp))
+    val (bg, fg) = edgeBadgeColors(edgePctPoints, oddsColors)
+    Surface(shape = RoundedCornerShape(8.dp), color = bg) {
         Text(
-            text = "같은 기간 전체 평균 ${formatPct1(baselinePct)}",
-            style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            text = "평소보다 ${formatEdgePp(edgePctPoints)}",
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+            style = MaterialTheme.typography.labelMedium,
+            fontWeight = FontWeight.Bold,
+            color = fg,
             maxLines = 1,
         )
     }
@@ -1292,12 +1615,45 @@ private fun TodayStateCard(symbol: SymbolItem, analysis: Analysis, fetch: FetchR
 
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(
-                    text = "이평선 배열 (현재가 대비): ${today.trend} (${today.maOrder})",
+                    text = "이평선 배열: ${today.trend}",
                     style = MaterialTheme.typography.bodyMedium,
                     fontWeight = FontWeight.SemiBold,
                 )
-                today.maLadder().forEach { (label, value) ->
-                    val isClose = label == "종가"
+                // 초보자도 이해하기 쉬운 사다리 열 헤더
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "지표",
+                        modifier = Modifier.weight(1f),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Text(
+                        text = "가격",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Spacer(Modifier.width(10.dp))
+                    Text(
+                        text = "현재가 대비",
+                        modifier = Modifier.widthIn(min = 64.dp),
+                        textAlign = TextAlign.End,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                today.maLadder().forEach { (rawLabel, value) ->
+                    val isClose = rawLabel == "종가"
+                    val friendlyLabel = when (rawLabel) {
+                        "종가" -> "현재 종가"
+                        "MA5" -> "5일선 (MA5)"
+                        "MA20" -> "20일선 (MA20)"
+                        "MA60" -> "60일선 (MA60)"
+                        "MA120" -> "120일선 (MA120)"
+                        else -> rawLabel
+                    }
                     val gapPct = if (today.close > 0.0) (value - today.close) / today.close * 100.0 else 0.0
                     Row(
                         modifier = Modifier
@@ -1307,36 +1663,37 @@ private fun TodayStateCard(symbol: SymbolItem, analysis: Analysis, fetch: FetchR
                                 if (isClose) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f)
                                 else Color.Transparent,
                             )
-                            .padding(horizontal = 8.dp, vertical = 4.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
+                            .padding(horizontal = 8.dp, vertical = 5.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text(
-                            text = label,
+                            text = friendlyLabel,
+                            modifier = Modifier.weight(1f),
                             style = MaterialTheme.typography.labelMedium,
                             fontWeight = if (isClose) FontWeight.Bold else FontWeight.Medium,
                             color = if (isClose) MaterialTheme.colorScheme.onPrimaryContainer
                             else MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
-                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                            Text(
-                                text = formatPrice(value, symbol.market),
-                                style = MaterialTheme.typography.labelMedium,
-                                fontWeight = if (isClose) FontWeight.Bold else FontWeight.Normal,
-                                color = if (isClose) MaterialTheme.colorScheme.onPrimaryContainer
-                                else MaterialTheme.colorScheme.onSurface,
-                                maxLines = 1,
-                            )
-                            Text(
-                                text = if (isClose) "현재가" else formatSignedPct(gapPct),
-                                modifier = Modifier.widthIn(min = 60.dp),
-                                textAlign = TextAlign.End,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = if (isClose) MaterialTheme.colorScheme.onPrimaryContainer
-                                else MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1,
-                            )
-                        }
+                        Text(
+                            text = formatPrice(value, symbol.market),
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = if (isClose) FontWeight.Bold else FontWeight.Normal,
+                            color = if (isClose) MaterialTheme.colorScheme.onPrimaryContainer
+                            else MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                        )
+                        Spacer(Modifier.width(10.dp))
+                        Text(
+                            text = if (isClose) "기준" else formatSignedPct(gapPct),
+                            modifier = Modifier.widthIn(min = 64.dp),
+                            textAlign = TextAlign.End,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (isClose) MaterialTheme.colorScheme.onPrimaryContainer
+                            else MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                        )
                     }
                 }
             }
@@ -1370,32 +1727,73 @@ private fun TodayStateCard(symbol: SymbolItem, analysis: Analysis, fetch: FetchR
 @Composable
 private fun RsiGauge(rsi: Double) {
     val fraction = (rsi / 100.0).coerceIn(0.0, 1.0).toFloat()
-    Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(8.dp)
-                .clip(RoundedCornerShape(4.dp))
-                .background(MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)),
-        ) {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth(fraction)
-                    .height(8.dp)
-                    .clip(RoundedCornerShape(4.dp))
-                    .background(MaterialTheme.colorScheme.primary),
-            )
-        }
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-        ) {
-            listOf("0", "30", "50", "70", "100").forEach { tick ->
-                Text(
-                    text = tick,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+    val dividerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.85f)
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+            val totalWidth = maxWidth
+            Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(10.dp)
+                        .clip(RoundedCornerShape(5.dp))
+                        .background(MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth(fraction)
+                            .fillMaxHeight()
+                            .clip(RoundedCornerShape(5.dp))
+                            .background(MaterialTheme.colorScheme.primary),
+                    )
+                    // 30 / 50 / 70 실제 비율 위치의 구간 구분선
+                    listOf(0.30f, 0.50f, 0.70f).forEach { mark ->
+                        Box(
+                            modifier = Modifier
+                                .offset(x = totalWidth * mark)
+                                .width(1.5.dp)
+                                .fillMaxHeight()
+                                .background(dividerColor),
+                        )
+                    }
+                }
+                // 0 / 30 / 50 / 70 / 100 눈금을 실제 비율(0%, 30%, 50%, 70%, 100%)에 정확히 배치
+                Box(modifier = Modifier.fillMaxWidth().heightIn(min = 16.dp)) {
+                    Text(
+                        text = "0",
+                        modifier = Modifier.align(Alignment.CenterStart),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Text(
+                        text = "30",
+                        modifier = Modifier
+                            .align(Alignment.CenterStart)
+                            .offset(x = (totalWidth * 0.30f - 8.dp).coerceAtLeast(0.dp)),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Text(
+                        text = "50",
+                        modifier = Modifier.align(Alignment.Center),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Text(
+                        text = "70",
+                        modifier = Modifier
+                            .align(Alignment.CenterStart)
+                            .offset(x = (totalWidth * 0.70f - 8.dp).coerceAtLeast(0.dp)),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Text(
+                        text = "100",
+                        modifier = Modifier.align(Alignment.CenterEnd),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
             }
         }
         Text(
@@ -1406,10 +1804,14 @@ private fun RsiGauge(rsi: Double) {
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ErrorCard(
     message: String,
+    kind: ErrorKind,
+    nextWiderMonths: Int?,
     onRetry: () -> Unit,
+    onWidenPeriod: () -> Unit,
     onChangeSymbol: () -> Unit,
 ) {
     val oddsColors = LocalOddsColors.current
@@ -1427,37 +1829,93 @@ private fun ErrorCard(
                 color = oddsColors.negative,
                 fontWeight = FontWeight.Medium,
             )
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(
-                    onClick = onRetry,
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = oddsColors.negative,
-                        contentColor = oddsColors.negativeContainer,
-                    ),
-                ) { Text("다시 시도") }
-                OutlinedButton(
-                    onClick = onChangeSymbol,
-                    border = BorderStroke(1.dp, oddsColors.negative),
-                    colors = ButtonDefaults.outlinedButtonColors(contentColor = oddsColors.negative),
-                ) { Text("종목 바꾸기") }
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                when (kind) {
+                    ErrorKind.NETWORK -> {
+                        Button(
+                            onClick = onRetry,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = oddsColors.negative,
+                                contentColor = oddsColors.negativeContainer,
+                            ),
+                        ) { Text("다시 시도") }
+                        OutlinedButton(
+                            onClick = onChangeSymbol,
+                            border = BorderStroke(1.dp, oddsColors.negative),
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = oddsColors.negative),
+                        ) { Text("종목 바꾸기") }
+                    }
+                    ErrorKind.INSUFFICIENT_HISTORY -> {
+                        Button(
+                            onClick = onChangeSymbol,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = oddsColors.negative,
+                                contentColor = oddsColors.negativeContainer,
+                            ),
+                        ) { Text("다른 종목 고르기") }
+                    }
+                    ErrorKind.EMPTY_WINDOW -> {
+                        if (nextWiderMonths != null) {
+                            Button(
+                                onClick = onWidenPeriod,
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = oddsColors.negative,
+                                    contentColor = oddsColors.negativeContainer,
+                                ),
+                            ) { Text("${formatMonths(nextWiderMonths)}로 넓혀 보기") }
+                        }
+                        OutlinedButton(
+                            onClick = onChangeSymbol,
+                            border = BorderStroke(1.dp, oddsColors.negative),
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = oddsColors.negative),
+                        ) { Text("종목 바꾸기") }
+                    }
+                }
             }
         }
     }
 }
 
 @Composable
-private fun InfoBanner(text: String, containerColor: Color, contentColor: Color) {
+private fun InfoBanner(
+    text: String,
+    containerColor: Color,
+    contentColor: Color,
+    actionLabel: String? = null,
+    onAction: (() -> Unit)? = null,
+) {
     Surface(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(10.dp),
         color = containerColor,
     ) {
-        Text(
-            text = text,
+        Column(
             modifier = Modifier.padding(12.dp),
-            style = MaterialTheme.typography.bodySmall,
-            color = contentColor,
-        )
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Text(
+                text = text,
+                style = MaterialTheme.typography.bodySmall,
+                color = contentColor,
+            )
+            if (actionLabel != null && onAction != null) {
+                OutlinedButton(
+                    onClick = onAction,
+                    border = BorderStroke(1.dp, contentColor.copy(alpha = 0.6f)),
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = contentColor),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                ) {
+                    Text(
+                        text = actionLabel,
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+            }
+        }
     }
 }
 

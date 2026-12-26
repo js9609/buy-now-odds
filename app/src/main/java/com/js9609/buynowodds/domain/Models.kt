@@ -80,4 +80,7 @@ data class Analysis(
     val month: HorizonStats,
 )
 
-class InsufficientDataException(message: String) : Exception(message)
+class InsufficientDataException(
+    message: String,
+    val emptyWindow: Boolean = false,
+) : Exception(message)

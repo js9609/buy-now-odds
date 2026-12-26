@@ -62,7 +62,12 @@ object Analyzer {
         )
 
         val eligibleInWindow = (0 until last).filter { valid(it) && candles[it].date >= windowStart }
-        if (eligibleInWindow.isEmpty()) throw InsufficientDataException("선택한 기간에 분석 가능한 데이터가 없어요")
+        if (eligibleInWindow.isEmpty()) {
+            throw InsufficientDataException(
+                "선택한 기간에 분석 가능한 데이터가 없어요. 기간을 넓혀 보세요.",
+                emptyWindow = true,
+            )
+        }
 
         val exactToday = exactKey(last)
         val looseToday = looseKey(last)

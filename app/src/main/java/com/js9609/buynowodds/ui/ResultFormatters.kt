@@ -5,20 +5,37 @@ import com.js9609.buynowodds.data.SymbolItem
 import com.js9609.buynowodds.domain.Analysis
 import com.js9609.buynowodds.domain.HorizonStats
 import com.js9609.buynowodds.domain.MatchMode
+import java.math.BigDecimal
 import java.util.Locale
 import kotlin.math.abs
 
 object ResultFormatters {
-    private const val EDGE_THRESHOLD_PP = 3.0
+    /** 한 줄 요약과 배지 색상이 일관되게 사용하는 평소 대비 유의미 격차 임계값(%p). */
+    const val EDGE_THRESHOLD_PP = 3.0
 
     fun formatMonths(months: Int): String = when {
         months >= 12 && months % 12 == 0 -> "${months}개월 (${months / 12}년)"
         else -> "${months}개월"
     }
 
-    fun formatNum(v: Double): String =
-        if (v == v.toLong().toDouble()) v.toLong().toString()
-        else String.format(Locale.US, "%.1f", v)
+    /** 결과 화면 가로 칩용 간결 라벨 (예: 1개월, 3개월, 6개월, 1년, 5년, 10년). */
+    fun formatMonthsShort(months: Int): String = when {
+        months >= 12 && months % 12 == 0 -> "${months / 12}년"
+        else -> "${months}개월"
+    }
+
+    fun formatNum(v: Double): String {
+        val clean = if (abs(v) < 1e-9) 0.0 else v
+        return if (clean == clean.toLong().toDouble()) clean.toLong().toString()
+        else BigDecimal.valueOf(clean).stripTrailingZeros().toPlainString()
+    }
+
+    /** 목표 수익률 표기 통일: 정수는 +5%, 소수는 +7.5%, 0은 0%. */
+    fun formatTargetPct(v: Double): String {
+        val clean = if (abs(v) < 1e-9) 0.0 else v
+        val sign = if (clean > 0) "+" else ""
+        return "$sign${formatNum(clean)}%"
+    }
 
     fun formatPct1(v: Double): String = "${String.format(Locale.US, "%.1f", v)}%"
     fun formatPct0(v: Double): String = "${String.format(Locale.US, "%.0f", v)}%"
@@ -52,7 +69,7 @@ object ResultFormatters {
      */
     fun buildTakeawaySentence(analysis: Analysis): String {
         val period = formatMonths(analysis.months)
-        val target = formatSignedPct(analysis.targetPct)
+        val target = formatTargetPct(analysis.targetPct)
         val canWiden = Presets.nextWiderMonths(analysis.months) != null
         val widenHint = if (canWiden) " 기간을 넓혀 비교해 보세요." else ""
 
@@ -121,7 +138,7 @@ object ResultFormatters {
             "${symbol.name} (${symbol.symbol})"
         }
         appendLine("[지금 사면?] $title")
-        appendLine("기간: 최근 ${formatMonths(analysis.months)} · 목표: ${formatSignedPct(analysis.targetPct)}")
+        appendLine("기간: 최근 ${formatMonths(analysis.months)} · 목표: ${formatTargetPct(analysis.targetPct)}")
         appendLine("오늘 상태(${analysis.asOf}): ${analysis.today.trend} (${analysis.today.maOrder}), RSI(14) ${String.format(Locale.US, "%.1f", analysis.today.rsi)}")
         appendLine()
         appendLine(formatShareLine("1주일 뒤(5거래일)", analysis.week))
@@ -144,8 +161,8 @@ object ResultFormatters {
         return "• $label: ${formatPct1(s.hitProb * 100)} [$tags]$edgeText"
     }
 
-    private fun formatEdgePp(pp: Double): String {
-        val clean = if (abs(pp) < 1e-9) 0.0 else pp
+    fun formatEdgePp(pp: Double): String {
+        val clean = if (abs(pp) < 0.05) 0.0 else pp
         return "${if (clean >= 0) "+" else ""}${String.format(Locale.US, "%.1f", clean)}%p"
     }
 }

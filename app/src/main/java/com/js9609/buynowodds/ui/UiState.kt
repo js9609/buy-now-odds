@@ -12,6 +12,12 @@ enum class Step(val index: Int, val label: String) {
     RESULT(3, "결과"),
 }
 
+enum class ErrorKind {
+    NETWORK,
+    INSUFFICIENT_HISTORY,
+    EMPTY_WINDOW,
+}
+
 object Presets {
     val months = listOf(1, 3, 6, 12, 60, 120)
     val targets = listOf(1.0, 3.0, 5.0, 10.0, 20.0)
@@ -23,6 +29,7 @@ object Presets {
 
 data class UiState(
     val step: Step = Step.SYMBOL,
+    val enteredResultDirectly: Boolean = false,
     // Step 1
     val query: String = "",
     val selectedMarket: Market? = null,
@@ -43,7 +50,16 @@ data class UiState(
     val history: FetchResult? = null,
     val analysis: Analysis? = null,
     val errorMessage: String? = null,
+    val errorKind: ErrorKind? = null,
 ) {
+    val isCustomTargetIncomplete: Boolean
+        get() = customTargetInput.trim().let {
+            it == "-" || it == "+" || it == "." || it == "-." || it == "+."
+        }
+
+    val canSubmitTarget: Boolean
+        get() = customTargetError == null && !isCustomTargetIncomplete
+
     fun isFavorite(symbol: String): Boolean =
         favoriteSymbols.any { it.symbol.equals(symbol, ignoreCase = true) }
 }

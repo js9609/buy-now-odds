@@ -100,7 +100,6 @@ class MainViewModel(
                         if (!userChangedFavorites) {
                             next = next.copy(favoriteSymbols = loadedPrefs.favorites)
                         } else if (loadedPrefs.favorites.isNotEmpty()) {
-                            // init 전 즐겨찾기를 토글했다면 기존 저장 목록과 병합(중복 제거)
                             val merged = (cur.favoriteSymbols + loadedPrefs.favorites.filterNot { saved ->
                                 cur.favoriteSymbols.any { it.symbol.equals(saved.symbol, ignoreCase = true) }
                             }).take(12)
@@ -196,12 +195,15 @@ class MainViewModel(
         }
     }
 
-    /** Step 1 → Step 2(또는 즐겨찾기 1탭 즉시 Step 3): 진행 중이던 이전 요청을 항상 취소한다. */
+    /** Step 1 → Step 2(또는 즐겨찾기 1탭 즉시 Step 3): 검색어를 비우고 진행 중 요청을 항상 취소한다. */
     fun selectSymbol(item: SymbolItem, openResultImmediately: Boolean = false) {
         if (openResultImmediately) {
             dismissCustomTargetError()
         }
-        // 이전 진행 중 시세 요청이 새 종목 상태를 덮어쓰지 않도록 항상 취소·시퀀스 증가
+        cancelTokenOffMain(searchToken)
+        searchToken = null
+        searchJob?.cancel()
+
         cancelTokenOffMain(fetchToken)
         fetchToken = null
         fetchJob?.cancel()
@@ -217,14 +219,21 @@ class MainViewModel(
             val updatedRecent = (listOf(item) + cur.recentSymbols.filterNot {
                 it.symbol.equals(item.symbol, ignoreCase = true)
             }).take(8)
+            val freshCatalog = SymbolCatalog.popular
             cur.copy(
                 step = targetStep,
+                enteredResultDirectly = openResultImmediately,
+                query = "",
+                searching = false,
+                rawSearchResults = freshCatalog,
+                searchResults = filterByMarket(freshCatalog, cur.selectedMarket),
                 selectedSymbol = item,
                 recentSymbols = updatedRecent,
                 loadingHistory = false,
                 history = memCached,
                 analysis = null,
                 errorMessage = null,
+                errorKind = null,
             )
         }
         if (recentStore != null) {
@@ -308,6 +317,18 @@ class MainViewModel(
         }
     }
 
+    /** 숫자 키패드와 함께 쓰는 부호(±) 토글. 입력 중 음수 전환을 한 탭으로 처리한다. */
+    fun toggleCustomTargetSign() {
+        val cur = _state.value.customTargetInput.trim()
+        val toggled = when {
+            cur.isEmpty() -> "-"
+            cur.startsWith("-") -> cur.removePrefix("-")
+            cur.startsWith("+") -> "-" + cur.removePrefix("+")
+            else -> "-$cur"
+        }
+        onCustomTargetChange(toggled)
+    }
+
     fun onCustomTargetChange(text: String) {
         userChangedTarget = true
         val trimmed = text.trim()
@@ -326,9 +347,10 @@ class MainViewModel(
             }
             return
         }
+        // "-", "." 등 입력 중간 상태는 빨간 오류 대신 입력 대기 상태로 부드럽게 처리
         if (trimmed == "-" || trimmed == "+" || trimmed == "." || trimmed == "-." || trimmed == "+.") {
             _state.update {
-                it.copy(customTargetInput = text, customTargetError = "숫자를 마저 입력해 주세요")
+                it.copy(customTargetInput = text, customTargetError = null)
             }
             return
         }
@@ -365,10 +387,10 @@ class MainViewModel(
         }
     }
 
-    /** 직접 입력 오류 문자열이 남아 다른 흐름(CTA/즐겨찾기 1탭)을 막지 않도록 마지막 유효 값으로 정리한다. */
+    /** 직접 입력 오류·미완료 문자열이 남아 다른 흐름을 막지 않도록 마지막 유효 값으로 정리한다. */
     fun dismissCustomTargetError() {
         _state.update { cur ->
-            if (cur.customTargetError == null) return@update cur
+            if (cur.customTargetError == null && !cur.isCustomTargetIncomplete) return@update cur
             val matchesPreset = Presets.targets.any { abs(it - cur.targetPct) < 1e-6 }
             val cleanInput = if (matchesPreset) "" else formatCleanDouble(cur.targetPct)
             cur.copy(customTargetInput = cleanInput, customTargetError = null)
@@ -379,8 +401,8 @@ class MainViewModel(
     fun calculate() {
         val cur = _state.value
         val sym = cur.selectedSymbol ?: return
-        if (cur.customTargetError != null) return
-        _state.update { it.copy(step = Step.RESULT, errorMessage = null) }
+        if (!cur.canSubmitTarget) return
+        _state.update { it.copy(step = Step.RESULT, errorMessage = null, errorKind = null) }
         if (cur.history != null && !cur.loadingHistory) {
             recomputeFromHistory()
         } else if (!cur.loadingHistory) {
@@ -398,22 +420,27 @@ class MainViewModel(
         when (step) {
             Step.SYMBOL -> {
                 dismissCustomTargetError()
-                _state.update { it.copy(step = Step.SYMBOL) }
+                _state.update { it.copy(step = Step.SYMBOL, enteredResultDirectly = false) }
             }
             Step.CONFIG -> {
                 if (_state.value.selectedSymbol == null) return
-                _state.update { it.copy(step = Step.CONFIG) }
+                _state.update { it.copy(step = Step.CONFIG, enteredResultDirectly = false) }
             }
             Step.RESULT -> calculate()
         }
     }
 
-    /** 시스템 뒤로가기 처리. Step 1이면 false 반환(앱 종료). */
+    /** 시스템 뒤로가기 처리. 즐겨찾기 1탭으로 바로 결과에 왔으면 Step 1로 복귀한다. */
     fun navigateBack(): Boolean = when (_state.value.step) {
-        Step.RESULT -> { _state.update { it.copy(step = Step.CONFIG) }; true }
+        Step.RESULT -> {
+            val dest = if (_state.value.enteredResultDirectly) Step.SYMBOL else Step.CONFIG
+            if (dest == Step.SYMBOL) dismissCustomTargetError()
+            _state.update { it.copy(step = dest, enteredResultDirectly = false) }
+            true
+        }
         Step.CONFIG -> {
             dismissCustomTargetError()
-            _state.update { it.copy(step = Step.SYMBOL) }
+            _state.update { it.copy(step = Step.SYMBOL, enteredResultDirectly = false) }
             true
         }
         Step.SYMBOL -> false
@@ -437,7 +464,7 @@ class MainViewModel(
         val token = CancelToken()
         fetchToken = token
         val normKey = SymbolCatalog.normalizeSymbol(symbol)
-        _state.update { it.copy(loadingHistory = true, errorMessage = null) }
+        _state.update { it.copy(loadingHistory = true, errorMessage = null, errorKind = null) }
         fetchJob = viewModelScope.launch {
             try {
                 val result = withContext(ioDispatcher) {
@@ -461,7 +488,13 @@ class MainViewModel(
             } catch (e: DataFetchException) {
                 if (seq != fetchSeq) return@launch
                 _state.update {
-                    it.copy(loadingHistory = false, history = null, analysis = null, errorMessage = e.message)
+                    it.copy(
+                        loadingHistory = false,
+                        history = null,
+                        analysis = null,
+                        errorMessage = e.message,
+                        errorKind = ErrorKind.NETWORK,
+                    )
                 }
             } catch (e: Exception) {
                 if (seq != fetchSeq) return@launch
@@ -471,6 +504,7 @@ class MainViewModel(
                         history = null,
                         analysis = null,
                         errorMessage = "데이터 처리 중 오류가 발생했어요: ${e.message ?: "알 수 없는 오류"}",
+                        errorKind = ErrorKind.NETWORK,
                     )
                 }
             }
@@ -482,12 +516,17 @@ class MainViewModel(
         val hist = overrideHistory ?: cur.history ?: return
         try {
             val analysis = Analyzer.analyze(hist.candles, cur.months, cur.targetPct)
-            _state.update { it.copy(analysis = analysis, errorMessage = null) }
+            _state.update { it.copy(analysis = analysis, errorMessage = null, errorKind = null) }
         } catch (e: InsufficientDataException) {
-            _state.update { it.copy(analysis = null, errorMessage = e.message) }
+            val kind = if (e.emptyWindow) ErrorKind.EMPTY_WINDOW else ErrorKind.INSUFFICIENT_HISTORY
+            _state.update { it.copy(analysis = null, errorMessage = e.message, errorKind = kind) }
         } catch (e: Exception) {
             _state.update {
-                it.copy(analysis = null, errorMessage = "분석 계산 중 오류가 발생했어요: ${e.message ?: "알 수 없는 오류"}")
+                it.copy(
+                    analysis = null,
+                    errorMessage = "분석 계산 중 오류가 발생했어요: ${e.message ?: "알 수 없는 오류"}",
+                    errorKind = ErrorKind.NETWORK,
+                )
             }
         }
     }

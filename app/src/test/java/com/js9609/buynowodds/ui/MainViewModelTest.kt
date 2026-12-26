@@ -142,11 +142,25 @@ class MainViewModelTest {
         vm.onCustomTargetChange("NaN")
         assertNotNull(vm.state.value.customTargetError)
         vm.onCustomTargetChange("-")
-        assertNotNull(vm.state.value.customTargetError)
+        assertNull(vm.state.value.customTargetError)
+        assertTrue(vm.state.value.isCustomTargetIncomplete)
+        assertFalse(vm.state.value.canSubmitTarget)
 
-        // Step 3에서 직접 입력창을 닫으면 에러 정리
+        // ± 부호 토글 검증
+        vm.onCustomTargetChange("7.5")
+        vm.toggleCustomTargetSign()
+        assertEquals("-7.5", vm.state.value.customTargetInput)
+        assertEquals(-7.5, vm.state.value.targetPct, 1e-6)
+        vm.toggleCustomTargetSign()
+        assertEquals("7.5", vm.state.value.customTargetInput)
+        assertEquals(7.5, vm.state.value.targetPct, 1e-6)
+
+        // Step 3에서 직접 입력창을 닫으면 미완료/오류 정리
+        vm.onCustomTargetChange("abc")
+        assertNotNull(vm.state.value.customTargetError)
         vm.dismissCustomTargetError()
         assertNull(vm.state.value.customTargetError)
+        assertTrue(vm.state.value.canSubmitTarget)
 
         // 빈 문자열로 지우면 마지막 프리셋(3.0%)으로 복원 + 즉시 재계산
         vm.onCustomTargetChange("")
@@ -376,16 +390,23 @@ class MainViewModelTest {
         assertEquals(listOf("005930.KS"), persisted.favorites.map { it.symbol })
     }
 
-    @Test fun favoriteOneTapHandlesFetchAndInsufficientDataErrors() = runTest(testDispatcher) {
+    @Test fun favoriteOneTapHandlesFetchAndInsufficientDataErrorsAndBackReturnsToSymbol() = runTest(testDispatcher) {
         val failingHttp = object : HttpClient {
             override fun get(url: String, cancelToken: CancelToken?): String = throw IOException("down")
         }
         val vmFail = MainViewModel(PriceRepository(failingHttp), ioDispatcher = testDispatcher, searchDebounceMs = 0L)
+        vmFail.onQueryChange("삼성")
         vmFail.selectSymbol(SymbolItem("AAPL", "애플", Market.US), openResultImmediately = true)
+        // 종목 선택 시 검색어 자동 초기화
+        assertEquals("", vmFail.state.value.query)
         advanceUntilIdle()
         assertEquals(Step.RESULT, vmFail.state.value.step)
+        assertEquals(ErrorKind.NETWORK, vmFail.state.value.errorKind)
         assertNotNull(vmFail.state.value.errorMessage)
         assertNull(vmFail.state.value.analysis)
+        // 즐겨찾기 1탭 직행 후 뒤로가기는 Step 2를 거치지 않고 Step 1로 즉시 복귀
+        assertTrue(vmFail.navigateBack())
+        assertEquals(Step.SYMBOL, vmFail.state.value.step)
 
         val shortHttp = object : HttpClient {
             override fun get(url: String, cancelToken: CancelToken?): String = yahooSeriesJson(days = 50)
@@ -394,7 +415,7 @@ class MainViewModelTest {
         vmShort.selectSymbol(SymbolItem("NEW", "신규", Market.US), openResultImmediately = true)
         advanceUntilIdle()
         assertEquals(Step.RESULT, vmShort.state.value.step)
-        assertNotNull(vmShort.state.value.errorMessage)
+        assertEquals(ErrorKind.INSUFFICIENT_HISTORY, vmShort.state.value.errorKind)
         assertTrue(vmShort.state.value.errorMessage!!.contains("데이터가 너무 적어요"))
     }
 }

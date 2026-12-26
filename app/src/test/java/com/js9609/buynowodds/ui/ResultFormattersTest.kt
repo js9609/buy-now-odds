@@ -135,4 +135,19 @@ class ResultFormattersTest {
         assertTrue(share.contains("평소 40.0% 대비 +40.0%p"))
         assertTrue(share.contains("투자 권유가 아닙니다"))
     }
+
+    @Test fun shortMonthsAndUnifiedTargetFormatting() {
+        assertEquals("1개월", ResultFormatters.formatMonthsShort(1))
+        assertEquals("6개월", ResultFormatters.formatMonthsShort(6))
+        assertEquals("1년", ResultFormatters.formatMonthsShort(12))
+        assertEquals("5년", ResultFormatters.formatMonthsShort(60))
+        assertEquals("10년", ResultFormatters.formatMonthsShort(120))
+
+        assertEquals("+5%", ResultFormatters.formatTargetPct(5.0))
+        assertEquals("+7.5%", ResultFormatters.formatTargetPct(7.5))
+        assertEquals("+2.25%", ResultFormatters.formatTargetPct(2.25))
+        assertEquals("0%", ResultFormatters.formatTargetPct(0.0))
+        assertEquals("0%", ResultFormatters.formatTargetPct(-0.0))
+        assertEquals("-5%", ResultFormatters.formatTargetPct(-5.0))
+    }
 }
