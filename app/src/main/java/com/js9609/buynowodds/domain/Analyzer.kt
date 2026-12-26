@@ -50,6 +50,11 @@ object Analyzer {
         if (!valid(last)) throw InsufficientDataException("지표를 계산할 데이터가 부족해요")
 
         val today = MarketState(
+            close = closes[last],
+            ma5 = ma5[last],
+            ma20 = ma20[last],
+            ma60 = ma60[last],
+            ma120 = ma120[last],
             maOrder = Indicators.maOrder(closes[last], ma5[last], ma20[last], ma60[last], ma120[last]),
             trend = Indicators.trend(ma5[last], ma20[last], ma60[last], ma120[last]),
             rsi = rsi[last],
@@ -72,6 +77,19 @@ object Analyzer {
             val idx = if (useLoose) looseIdx else exactIdx
 
             val rets = idx.map { pctReturn(it, it + h) }
+            val samples = idx.indices.map { pos ->
+                val i = idx[pos]
+                val r = rets[pos]
+                SampleDay(
+                    date = candles[i].date,
+                    entryClose = closes[i],
+                    exitDate = candles[i + h].date,
+                    exitClose = closes[i + h],
+                    returnRatio = r,
+                    hit = r >= target,
+                )
+            }.asReversed() // 최신 유사일이 먼저 보이도록 내림차순
+
             val hits = rets.count { it >= target }
             val touch = idx.count { i -> (1..h).any { pctReturn(i, i + it) >= target } }
             val sorted = rets.sorted()
@@ -105,6 +123,7 @@ object Analyzer {
                 clusters = clusters,
                 baselineHitProb = if (base.isEmpty()) 0.0 else baseHits.toDouble() / base.size,
                 baselineN = base.size,
+                samples = samples,
             )
         }
 

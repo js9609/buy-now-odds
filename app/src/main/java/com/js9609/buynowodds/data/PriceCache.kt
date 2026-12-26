@@ -96,12 +96,20 @@ class RecentSymbolsStore(private val file: File, private val maxItems: Int = 8) 
     private fun loadUnlocked(): List<SymbolItem> {
         if (!file.exists()) return emptyList()
         return runCatching {
-            file.readLines(Charsets.UTF_8).mapNotNull { line ->
+            val seen = HashSet<String>()
+            val out = ArrayList<SymbolItem>(maxItems)
+            for (line in file.readLines(Charsets.UTF_8)) {
+                if (out.size >= maxItems) break
                 val p = line.split("\t")
-                if (p.size < 3) return@mapNotNull null
-                val market = runCatching { Market.valueOf(p[2]) }.getOrDefault(Market.US)
-                SymbolItem(p[0], p[1], market)
+                if (p.size < 3) continue
+                val sym = p[0].trim()
+                if (sym.isEmpty() || !seen.add(sym.uppercase(Locale.ROOT))) continue
+                val name = p[1].trim().ifBlank { sym }
+                val market = runCatching { Market.valueOf(p[2].trim()) }
+                    .getOrElse { SymbolCatalog.findOrCreate(sym).market }
+                out.add(SymbolItem(sym, name, market))
             }
+            out
         }.getOrDefault(emptyList())
     }
 
@@ -129,6 +137,75 @@ class RecentSymbolsStore(private val file: File, private val maxItems: Int = 8) 
             }
         }
         updated
+    }
+
+    private fun sanitize(s: String): String =
+        s.replace('\t', ' ').replace('\r', ' ').replace('\n', ' ').trim()
+}
+
+data class UserPrefs(
+    val months: Int = 12,
+    val targetPct: Double = 5.0,
+    val favorites: List<SymbolItem> = emptyList(),
+)
+
+/** 사용자의 마지막 분석 설정(기간·목표%)과 즐겨찾기 종목을 로컬 파일에 원자적으로 저장한다. */
+class UserPrefsStore(private val file: File, private val maxFavorites: Int = 12) {
+    private val lock = Any()
+
+    fun load(): UserPrefs = synchronized(lock) {
+        if (!file.exists()) return@synchronized UserPrefs()
+        runCatching {
+            val lines = file.readLines(Charsets.UTF_8)
+            var months = 12
+            var targetPct = 5.0
+            val favs = ArrayList<SymbolItem>()
+            val seen = HashSet<String>()
+            for (line in lines) {
+                val p = line.split("\t")
+                when (p.firstOrNull()) {
+                    "M" -> p.getOrNull(1)?.toIntOrNull()?.takeIf { it > 0 }?.let { months = it }
+                    "T" -> p.getOrNull(1)?.toDoubleOrNull()?.takeIf { it.isFinite() }?.let { targetPct = it }
+                    "F" -> if (p.size >= 4 && favs.size < maxFavorites) {
+                        val sym = p[1].trim()
+                        if (sym.isEmpty() || !seen.add(sym.uppercase(Locale.ROOT))) continue
+                        val name = p[2].trim().ifBlank { sym }
+                        val market = runCatching { Market.valueOf(p[3].trim()) }
+                            .getOrElse { SymbolCatalog.findOrCreate(sym).market }
+                        favs.add(SymbolItem(sym, name, market))
+                    }
+                }
+            }
+            UserPrefs(months = months, targetPct = targetPct, favorites = favs)
+        }.getOrDefault(UserPrefs())
+    }
+
+    fun save(prefs: UserPrefs) = synchronized(lock) {
+        runCatching {
+            val parent = file.parentFile
+            if (parent != null && !parent.exists()) parent.mkdirs()
+            val tmp = File.createTempFile("prefs_", ".tmp", parent ?: File("."))
+            try {
+                val content = buildString {
+                    append("M\t").append(prefs.months).append('\n')
+                    append("T\t").append(prefs.targetPct).append('\n')
+                    for (item in prefs.favorites.take(maxFavorites)) {
+                        append("F\t")
+                            .append(sanitize(item.symbol)).append('\t')
+                            .append(sanitize(item.name)).append('\t')
+                            .append(item.market.name).append('\n')
+                    }
+                }
+                tmp.writeText(content, Charsets.UTF_8)
+                if (!tmp.renameTo(file)) {
+                    tmp.copyTo(file, overwrite = true)
+                    tmp.delete()
+                }
+            } catch (t: Throwable) {
+                tmp.delete()
+                throw t
+            }
+        }
     }
 
     private fun sanitize(s: String): String =

@@ -15,24 +15,49 @@ data class SymbolItem(
     val market: Market,
 )
 
+private data class CatalogEntry(
+    val item: SymbolItem,
+    val aliases: List<String> = emptyList(),
+)
+
 object SymbolCatalog {
-    val popular: List<SymbolItem> = listOf(
-        SymbolItem("005930.KS", "삼성전자", Market.KR),
-        SymbolItem("000660.KS", "SK하이닉스", Market.KR),
-        SymbolItem("035420.KS", "NAVER", Market.KR),
-        SymbolItem("005380.KS", "현대차", Market.KR),
-        SymbolItem("069500.KS", "KODEX 200", Market.KR),
-        SymbolItem("AAPL", "애플", Market.US),
-        SymbolItem("NVDA", "엔비디아", Market.US),
-        SymbolItem("TSLA", "테슬라", Market.US),
-        SymbolItem("MSFT", "마이크로소프트", Market.US),
-        SymbolItem("SPY", "S&P 500 ETF", Market.US),
-        SymbolItem("QQQ", "나스닥100 ETF", Market.US),
-        SymbolItem("BTC-USD", "비트코인", Market.CRYPTO),
-        SymbolItem("ETH-USD", "이더리움", Market.CRYPTO),
-        SymbolItem("^KS11", "코스피", Market.INDEX),
-        SymbolItem("^IXIC", "나스닥 종합", Market.INDEX),
+    private val entries: List<CatalogEntry> = listOf(
+        // 한국 (코스피 / 코스닥 / ETF)
+        CatalogEntry(SymbolItem("005930.KS", "삼성전자", Market.KR), listOf("삼전", "samsung")),
+        CatalogEntry(SymbolItem("000660.KS", "SK하이닉스", Market.KR), listOf("하닉", "하이닉스", "hynix")),
+        CatalogEntry(SymbolItem("035420.KS", "NAVER", Market.KR), listOf("네이버")),
+        CatalogEntry(SymbolItem("035720.KS", "카카오", Market.KR), listOf("kakao")),
+        CatalogEntry(SymbolItem("005380.KS", "현대차", Market.KR), listOf("현대자동차", "hyundai")),
+        CatalogEntry(SymbolItem("373220.KS", "LG에너지솔루션", Market.KR), listOf("엘지에너지", "엘엔솔", "lges")),
+        CatalogEntry(SymbolItem("068270.KS", "셀트리온", Market.KR), listOf("celltrion")),
+        CatalogEntry(SymbolItem("086520.KQ", "에코프로", Market.KR), listOf("ecopro")),
+        CatalogEntry(SymbolItem("196170.KQ", "알테오젠", Market.KR), listOf("alteogen")),
+        CatalogEntry(SymbolItem("069500.KS", "KODEX 200", Market.KR), listOf("코덱스", "코스피200")),
+        // 미국 (빅테크 / 인기 ETF)
+        CatalogEntry(SymbolItem("AAPL", "애플", Market.US), listOf("apple")),
+        CatalogEntry(SymbolItem("NVDA", "엔비디아", Market.US), listOf("nvidia")),
+        CatalogEntry(SymbolItem("TSLA", "테슬라", Market.US), listOf("tesla")),
+        CatalogEntry(SymbolItem("MSFT", "마이크로소프트", Market.US), listOf("마소", "microsoft")),
+        CatalogEntry(SymbolItem("AMZN", "아마존", Market.US), listOf("amazon")),
+        CatalogEntry(SymbolItem("GOOGL", "알파벳 (구글)", Market.US), listOf("구글", "google", "alphabet")),
+        CatalogEntry(SymbolItem("SPY", "S&P 500 ETF", Market.US), listOf("스파이", "에스앤피", "sp500")),
+        CatalogEntry(SymbolItem("QQQ", "나스닥100 ETF", Market.US), listOf("큐큐큐", "나스닥")),
+        CatalogEntry(SymbolItem("SCHD", "미국배당다우존스 ETF", Market.US), listOf("슈드", "배당")),
+        CatalogEntry(SymbolItem("TQQQ", "나스닥100 3배 ETF", Market.US), listOf("티큐", "티큐큐큐")),
+        CatalogEntry(SymbolItem("SOXL", "반도체 3배 ETF", Market.US), listOf("속슬", "반도체")),
+        // 코인
+        CatalogEntry(SymbolItem("BTC-USD", "비트코인", Market.CRYPTO), listOf("비트", "bitcoin", "btc")),
+        CatalogEntry(SymbolItem("ETH-USD", "이더리움", Market.CRYPTO), listOf("이더", "ethereum", "eth")),
+        CatalogEntry(SymbolItem("SOL-USD", "솔라나", Market.CRYPTO), listOf("solana", "sol")),
+        CatalogEntry(SymbolItem("XRP-USD", "리플", Market.CRYPTO), listOf("ripple", "xrp")),
+        // 지수
+        CatalogEntry(SymbolItem("^KS11", "코스피", Market.INDEX), listOf("kospi")),
+        CatalogEntry(SymbolItem("^KQ11", "코스닥", Market.INDEX), listOf("kosdaq")),
+        CatalogEntry(SymbolItem("^IXIC", "나스닥 종합", Market.INDEX), listOf("nasdaq")),
+        CatalogEntry(SymbolItem("^GSPC", "S&P 500 지수", Market.INDEX), listOf("sp500", "에스앤피")),
     )
+
+    val popular: List<SymbolItem> = entries.map { it.item }
 
     private val krSixDigits = Regex("^\\d{6}$")
     private val tickerPattern = Regex("^[A-Za-z0-9.^=-]+$")
@@ -53,16 +78,21 @@ object SymbolCatalog {
     fun filterLocal(query: String): List<SymbolItem> {
         val q = query.trim().lowercase(Locale.ROOT)
         if (q.isEmpty()) return popular
-        return popular.filter {
-            it.symbol.lowercase(Locale.ROOT).contains(q) ||
-                it.name.lowercase(Locale.ROOT).contains(q)
-        }
+        return entries
+            .filter { e ->
+                e.item.symbol.lowercase(Locale.ROOT).contains(q) ||
+                    e.item.name.lowercase(Locale.ROOT).contains(q) ||
+                    e.aliases.any { it.lowercase(Locale.ROOT).contains(q) }
+            }
+            .map { it.item }
     }
 
     fun findOrCreate(rawSymbol: String): SymbolItem {
         val trimmed = rawSymbol.trim()
-        // 한글/영문 이름이 인기 종목과 정확히 일치하면 해당 종목 반환
-        popular.firstOrNull { it.name.equals(trimmed, ignoreCase = true) }?.let { return it }
+        entries.firstOrNull { e ->
+            e.item.name.equals(trimmed, ignoreCase = true) ||
+                e.aliases.any { it.equals(trimmed, ignoreCase = true) }
+        }?.let { return it.item }
         val norm = normalizeSymbol(trimmed)
         popular.firstOrNull { it.symbol.equals(norm, ignoreCase = true) }?.let { return it }
         val market = when {

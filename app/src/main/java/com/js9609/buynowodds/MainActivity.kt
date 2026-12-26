@@ -11,6 +11,7 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import com.js9609.buynowodds.data.FilePriceCache
 import com.js9609.buynowodds.data.PriceRepository
 import com.js9609.buynowodds.data.RecentSymbolsStore
+import com.js9609.buynowodds.data.UserPrefsStore
 import com.js9609.buynowodds.ui.BuyNowOddsApp
 import com.js9609.buynowodds.ui.BuyNowOddsTheme
 import com.js9609.buynowodds.ui.MainViewModel
@@ -26,7 +27,8 @@ class MainActivity : ComponentActivity() {
             cache = FilePriceCache(File(cacheDir, "price_cache")),
         )
         val recentStore = RecentSymbolsStore(File(filesDir, "recent_symbols.tsv"))
-        val factory = MainViewModel.Factory(repository, recentStore)
+        val prefsStore = UserPrefsStore(File(filesDir, "user_prefs.tsv"))
+        val factory = MainViewModel.Factory(repository, recentStore, prefsStore)
 
         setContent {
             BuyNowOddsTheme {

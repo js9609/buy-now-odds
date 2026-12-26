@@ -23,8 +23,21 @@ import org.junit.Test
 import java.io.IOException
 import java.time.LocalDate
 
+import com.js9609.buynowodds.data.CachedHistory
+import com.js9609.buynowodds.data.FilePriceCache
+import com.js9609.buynowodds.data.UserPrefs
+import com.js9609.buynowodds.data.UserPrefsStore
+import com.js9609.buynowodds.domain.Candle
+import org.junit.Rule
+import org.junit.rules.TemporaryFolder
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+
 @OptIn(ExperimentalCoroutinesApi::class)
 class MainViewModelTest {
+
+    @get:Rule
+    val tempFolder = TemporaryFolder()
 
     private val testDispatcher = StandardTestDispatcher()
 
@@ -211,5 +224,177 @@ class MainViewModelTest {
         advanceUntilIdle()
         assertEquals("BBB", vm.state.value.selectedSymbol?.symbol)
         assertEquals(500.0, vm.state.value.history!!.candles.first().close, 1e-6)
+    }
+
+    @Test fun favoriteToggleOneTapResultAndMemoryCacheReuse() = runTest(testDispatcher) {
+        var httpCalls = 0
+        val http = object : HttpClient {
+            override fun get(url: String, cancelToken: CancelToken?): String {
+                httpCalls++
+                return yahooSeriesJson()
+            }
+        }
+        val vm = MainViewModel(PriceRepository(http), ioDispatcher = testDispatcher, searchDebounceMs = 0L)
+        val aapl = SymbolItem("AAPL", "애플", Market.US)
+
+        vm.toggleFavorite(aapl)
+        assertTrue(vm.state.value.isFavorite("AAPL"))
+
+        // 즐겨찾기 1탭 바로 결과 진입
+        vm.selectSymbol(aapl, openResultImmediately = true)
+        advanceUntilIdle()
+        assertEquals(Step.RESULT, vm.state.value.step)
+        assertNotNull(vm.state.value.analysis)
+        assertEquals(1, httpCalls)
+
+        // 종목 변경 후 다시 선택 시 세션 메모리 캐시 재사용(추가 HTTP 0회)
+        vm.goToStep(Step.SYMBOL)
+        vm.selectSymbol(aapl, openResultImmediately = true)
+        assertEquals(Step.RESULT, vm.state.value.step)
+        assertNotNull(vm.state.value.analysis)
+        assertEquals(1, httpCalls)
+
+        // 결과 포맷터 및 공유 텍스트 검증
+        val analysis = vm.state.value.analysis!!
+        val takeaway = ResultFormatters.buildTakeawaySentence(analysis)
+        assertTrue(takeaway.isNotBlank())
+        val share = ResultFormatters.buildShareText(aapl, analysis)
+        assertTrue(share.contains("AAPL") && share.contains("투자 권유가 아닙니다"))
+        assertEquals("58,400원", ResultFormatters.formatPrice(58400.0, Market.KR))
+        assertEquals("$185.40", ResultFormatters.formatPrice(185.4, Market.US))
+        assertEquals("$0.5432", ResultFormatters.formatPrice(0.5432, Market.CRYPTO))
+    }
+
+    @Test fun memoryCacheHitCancelsInFlightFetchAndExpiresByTtl() = runTest(testDispatcher) {
+        var now = 10_000L
+        var callsA = 0
+        val http = object : HttpClient {
+            override fun get(url: String, cancelToken: CancelToken?): String = when {
+                url.contains("AAA") -> { callsA++; yahooSeriesJson(base = 100.0) }
+                else -> yahooSeriesJson(base = 999.0)
+            }
+        }
+        val vm = MainViewModel(
+            repository = PriceRepository(http),
+            ioDispatcher = testDispatcher,
+            searchDebounceMs = 0L,
+            nowMillis = { now },
+            memoryCacheTtlMillis = 10_000L,
+        )
+        val a = SymbolItem("AAA", "AAA", Market.US)
+        val b = SymbolItem("BBB", "BBB", Market.US)
+
+        // 1) A 로드하여 메모리 캐시에 적재
+        vm.selectSymbol(a, openResultImmediately = true)
+        advanceUntilIdle()
+        assertEquals(1, callsA)
+
+        // 2) 미캐시 B 선택(요청 아직 대기 중, loadingHistory == true) → 완료 전 A 1탭 재선택
+        vm.selectSymbol(b, openResultImmediately = false)
+        assertTrue(vm.state.value.loadingHistory)
+        vm.selectSymbol(a, openResultImmediately = true)
+        // 즉시 로딩 해제 및 A 분석 완료, 이후 idle을 돌려도 B 응답이 A를 덮어쓰지 않음!
+        assertFalse(vm.state.value.loadingHistory)
+        assertNotNull(vm.state.value.analysis)
+        advanceUntilIdle()
+        assertEquals("AAA", vm.state.value.selectedSymbol?.symbol)
+        assertEquals(100.0, vm.state.value.history!!.candles.first().close, 1e-6)
+        assertEquals(1, callsA)
+
+        // 3) TTL 만료 후 재선택 시 네트워크 다시 조회
+        now += 20_000L
+        vm.selectSymbol(a, openResultImmediately = true)
+        advanceUntilIdle()
+        assertEquals(2, callsA)
+    }
+
+    @Test fun staleOfflineResultIsNotCachedInMemory() = runTest(testDispatcher) {
+        val diskCache = FilePriceCache(tempFolder.newFolder("stale_mem_cache"))
+        val start = LocalDate.of(2023, 1, 1)
+        val candles = List(200) { Candle(start.plusDays(it.toLong()), 100.0 + it) }
+        diskCache.write("AAPL", CachedHistory(candles, fetchedAtMillis = 1_000L, source = "Yahoo Finance"))
+
+        var online = false
+        val http = object : HttpClient {
+            override fun get(url: String, cancelToken: CancelToken?): String {
+                if (!online) throw IOException("offline")
+                return yahooSeriesJson(base = 500.0)
+            }
+        }
+        val repo = PriceRepository(http, diskCache, nowMillis = { 100_000_000L }, cacheTtlMillis = 1_000L)
+        val vm = MainViewModel(repo, ioDispatcher = testDispatcher, searchDebounceMs = 0L)
+        val aapl = SymbolItem("AAPL", "애플", Market.US)
+
+        // 오프라인 stale 응답 수신
+        vm.selectSymbol(aapl, openResultImmediately = true)
+        advanceUntilIdle()
+        assertTrue(vm.state.value.history!!.stale)
+
+        // 네트워크 복구 후 재선택 시 stale이 메모리 캐시되지 않았으므로 최신 데이터 재수신!
+        online = true
+        vm.selectSymbol(aapl, openResultImmediately = true)
+        advanceUntilIdle()
+        assertFalse(vm.state.value.history!!.stale)
+        assertEquals(500.0, vm.state.value.history!!.candles.first().close, 1e-6)
+    }
+
+    @Test fun prefsRestoreCustomTargetExactDecimalAndPreserveFieldsBeforeInit() = runTest(testDispatcher) {
+        val prefsFile = tempFolder.newFile("prefs_vm.tsv")
+        val prefsStore = UserPrefsStore(prefsFile)
+        val fav = SymbolItem("005930.KS", "삼성전자", Market.KR)
+        prefsStore.save(UserPrefs(months = 60, targetPct = 2.25, favorites = listOf(fav)))
+
+        val http = object : HttpClient {
+            override fun get(url: String, cancelToken: CancelToken?): String = yahooSeriesJson()
+        }
+
+        // 1) 재실행 시 2.25가 반올림(2.3)되지 않고 정확히 "2.25"로 복원되는지 검증
+        val vm1 = MainViewModel(PriceRepository(http), prefsStore = prefsStore, ioDispatcher = testDispatcher, searchDebounceMs = 0L)
+        advanceUntilIdle()
+        assertEquals(60, vm1.state.value.months)
+        assertEquals(2.25, vm1.state.value.targetPct, 1e-9)
+        assertEquals("2.25", vm1.state.value.customTargetInput)
+        assertTrue(vm1.state.value.isFavorite("005930.KS"))
+
+        // "-0" 입력 시 -0.0이 아닌 0.0으로 정규화
+        vm1.onCustomTargetChange("-0")
+        advanceUntilIdle()
+        assertEquals(0.0, vm1.state.value.targetPct, 0.0)
+        assertFalse(java.lang.Double.doubleToRawLongBits(vm1.state.value.targetPct) < 0)
+
+        // 2) init 완료 전 사용자가 기간만 변경해도 기존 즐겨찾기와 저장 목표%(2.25)가 소실되지 않는지 검증
+        prefsStore.save(UserPrefs(months = 60, targetPct = 2.25, favorites = listOf(fav)))
+        val vm2 = MainViewModel(PriceRepository(http), prefsStore = prefsStore, ioDispatcher = testDispatcher, searchDebounceMs = 0L)
+        vm2.selectMonths(3) // init 실행 전 호출
+        advanceUntilIdle()
+        assertEquals(3, vm2.state.value.months)
+        assertEquals(2.25, vm2.state.value.targetPct, 1e-9)
+        assertTrue(vm2.state.value.isFavorite("005930.KS"))
+        val persisted = prefsStore.load()
+        assertEquals(3, persisted.months)
+        assertEquals(2.25, persisted.targetPct, 1e-9)
+        assertEquals(listOf("005930.KS"), persisted.favorites.map { it.symbol })
+    }
+
+    @Test fun favoriteOneTapHandlesFetchAndInsufficientDataErrors() = runTest(testDispatcher) {
+        val failingHttp = object : HttpClient {
+            override fun get(url: String, cancelToken: CancelToken?): String = throw IOException("down")
+        }
+        val vmFail = MainViewModel(PriceRepository(failingHttp), ioDispatcher = testDispatcher, searchDebounceMs = 0L)
+        vmFail.selectSymbol(SymbolItem("AAPL", "애플", Market.US), openResultImmediately = true)
+        advanceUntilIdle()
+        assertEquals(Step.RESULT, vmFail.state.value.step)
+        assertNotNull(vmFail.state.value.errorMessage)
+        assertNull(vmFail.state.value.analysis)
+
+        val shortHttp = object : HttpClient {
+            override fun get(url: String, cancelToken: CancelToken?): String = yahooSeriesJson(days = 50)
+        }
+        val vmShort = MainViewModel(PriceRepository(shortHttp), ioDispatcher = testDispatcher, searchDebounceMs = 0L)
+        vmShort.selectSymbol(SymbolItem("NEW", "신규", Market.US), openResultImmediately = true)
+        advanceUntilIdle()
+        assertEquals(Step.RESULT, vmShort.state.value.step)
+        assertNotNull(vmShort.state.value.errorMessage)
+        assertTrue(vmShort.state.value.errorMessage!!.contains("데이터가 너무 적어요"))
     }
 }

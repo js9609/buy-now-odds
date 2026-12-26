@@ -243,4 +243,67 @@ class PriceRepositoryTest {
         val list = store.load()
         assertEquals(listOf("AAPL", "005930.KS"), list.map { it.symbol })
     }
+
+    @Test fun userPrefsStoreRoundTripAndCorruptSafe() {
+        val file = tempFolder.newFile("prefs.tsv")
+        val store = UserPrefsStore(file)
+        assertEquals(UserPrefs(), store.load())
+
+        val saved = UserPrefs(
+            months = 60,
+            targetPct = 7.5,
+            favorites = listOf(
+                SymbolItem("005930.KS", "삼성전자", Market.KR),
+                SymbolItem("SCHD", "미국배당다우존스 ETF", Market.US),
+            ),
+        )
+        store.save(saved)
+        val loaded = store.load()
+        assertEquals(60, loaded.months)
+        assertEquals(7.5, loaded.targetPct, 1e-6)
+        assertEquals(listOf("005930.KS", "SCHD"), loaded.favorites.map { it.symbol })
+
+        // 손상 파일이어도 기본값으로 안전 복구
+        file.writeText("M\tnotanint\nT\tNaN\nF\tbroken")
+        val fallback = store.load()
+        assertEquals(12, fallback.months)
+        assertEquals(5.0, fallback.targetPct, 1e-6)
+        assertTrue(fallback.favorites.isEmpty())
+    }
+
+    @Test fun koreanAliasSearchWorks() {
+        assertEquals("005930.KS", SymbolCatalog.filterLocal("삼전").first().symbol)
+        assertEquals("SCHD", SymbolCatalog.filterLocal("슈드").first().symbol)
+        assertEquals("086520.KQ", SymbolCatalog.filterLocal("에코프로").first().symbol)
+        assertEquals("000660.KS", SymbolCatalog.findOrCreate("하닉").symbol)
+    }
+
+    @Test fun expiredCacheFallsBackToStaleWhenForceRefreshFalseAndOffline() {
+        val cache = FilePriceCache(tempFolder.newFolder("cache_ttl"))
+        cache.write(
+            "AAPL",
+            CachedHistory(
+                listOf(Candle(LocalDate.of(2024, 1, 2), 185.0)),
+                fetchedAtMillis = 1_000L,
+                source = "Yahoo Finance",
+            ),
+        )
+        val offlineHttp = object : HttpClient {
+            override fun get(url: String, cancelToken: CancelToken?): String = throw IOException("offline")
+        }
+        val repo = PriceRepository(offlineHttp, cache, nowMillis = { 100_000L }, cacheTtlMillis = 10_000L)
+        val res = repo.getHistory("AAPL", forceRefresh = false)
+        assertTrue(res.fromCache)
+        assertTrue(res.stale)
+    }
+
+    @Test fun malformedOrEmptyYahooJsonFallsBackToStooq() {
+        val http = object : HttpClient {
+            override fun get(url: String, cancelToken: CancelToken?): String =
+                if (url.contains("yahoo.com")) "{not-json" else sampleStooqCsv
+        }
+        val res = PriceRepository(http, cache = null).getHistory("AAPL")
+        assertEquals("Stooq", res.source)
+        assertEquals(3, res.candles.size)
+    }
 }

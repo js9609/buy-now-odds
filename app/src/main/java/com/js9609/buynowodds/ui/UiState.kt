@@ -28,6 +28,7 @@ data class UiState(
     val selectedMarket: Market? = null,
     val rawSearchResults: List<SymbolItem> = SymbolCatalog.popular,
     val searchResults: List<SymbolItem> = SymbolCatalog.popular,
+    val favoriteSymbols: List<SymbolItem> = emptyList(),
     val recentSymbols: List<SymbolItem> = emptyList(),
     val searching: Boolean = false,
     // Step 2
@@ -42,4 +43,7 @@ data class UiState(
     val history: FetchResult? = null,
     val analysis: Analysis? = null,
     val errorMessage: String? = null,
-)
+) {
+    fun isFavorite(symbol: String): Boolean =
+        favoriteSymbols.any { it.symbol.equals(symbol, ignoreCase = true) }
+}

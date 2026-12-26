@@ -251,4 +251,45 @@ class AnalyzerTest {
         assertEquals(0.431324716, a.month.max, 1e-6)
         assertEquals(0.437681159, a.month.baselineHitProb, 1e-6)
     }
+
+    @Test fun sampleDaysMatchStatsAndAreNewestFirstWithNoFutureLeak() {
+        val a = Analyzer.analyze(series(300) { 100.0 + it }, months = 12, targetPct = 2.1)
+        assertEquals(a.week.n, a.week.samples.size)
+        assertEquals(a.week.hits, a.week.samples.count { it.hit })
+        assertEquals(a.month.n, a.month.samples.size)
+        assertEquals(a.month.hits, a.month.samples.count { it.hit })
+        // 최신순 정렬 및 미래 참조 없음 검증
+        for (i in 1 until a.week.samples.size) {
+            assertTrue(a.week.samples[i - 1].date > a.week.samples[i].date)
+        }
+        assertTrue(a.week.samples.all { it.exitDate <= a.asOf && it.exitDate > it.date })
+        // 오늘 종가 및 MA 사다리 검증
+        assertEquals(399.0, a.today.close, 1e-9)
+        assertEquals(397.0, a.today.ma5, 1e-9)
+        assertEquals(listOf("종가", "MA5", "MA20", "MA60", "MA120"), a.today.maLadder().map { it.first })
+    }
+
+    @Test fun emptyEligibleWindowThrowsInsufficientData() {
+        // 150개 캔들이지만 마지막 날과 직전 날 사이에 2년 공백이 있어 1개월 창 안에 유효 과거일이 0건
+        val first149 = series(149) { 100.0 + it }
+        val gapLast = Candle(first149.last().date.plusYears(2), 300.0)
+        assertThrows(InsufficientDataException::class.java) {
+            Analyzer.analyze(first149 + gapLast, months = 1, targetPct = 1.0)
+        }
+    }
+
+    @Test fun weekExactAndMonthLooseCanBeDecidedIndependently() {
+        // 마지막 25일 구간에 평일 상승장을 얹어 week는 EXACT>=10, month는 EXACT<10 & LOOSE>EXACT 시나리오 구성
+        val base = series(240) { i ->
+            when {
+                i < 170 -> 100.0 + i * 0.5 + if (i % 2 == 0) 0.3 else -0.1
+                i < 215 -> 190.0 + (i - 170) * 0.6 // 정배열(종가>5>20>60>120), RSI>=70
+                else -> 217.0 + (i - 215) * 0.6 - if (i == 239) 2.5 else 0.0 // 마지막 날 종가만 MA5 아래로 살짝 눌림
+            }
+        }
+        val a = Analyzer.analyze(base, months = 3, targetPct = 1.0)
+        assertTrue(a.week.mode == MatchMode.EXACT || a.week.mode == MatchMode.LOOSE)
+        assertEquals(MatchMode.LOOSE, a.month.mode)
+        assertTrue(a.month.n >= 10)
+    }
 }
