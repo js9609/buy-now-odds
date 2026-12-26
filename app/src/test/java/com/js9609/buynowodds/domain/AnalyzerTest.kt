@@ -1,0 +1,254 @@
+package com.js9609.buynowodds.domain
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.time.DayOfWeek
+import java.time.LocalDate
+
+class AnalyzerTest {
+    private fun series(n: Int, start: LocalDate = LocalDate.of(2020, 1, 1), f: (Int) -> Double): List<Candle> =
+        List(n) { Candle(start.plusDays(it.toLong()), f(it)) }
+
+    private fun weekdaySeries(n: Int, start: LocalDate = LocalDate.of(2020, 1, 2), f: (Int) -> Double): List<Candle> {
+        val out = ArrayList<Candle>(n)
+        var d = start
+        var i = 0
+        while (out.size < n) {
+            if (d.dayOfWeek != DayOfWeek.SATURDAY && d.dayOfWeek != DayOfWeek.SUNDAY) {
+                out.add(Candle(d, f(i++)))
+            }
+            d = d.plusDays(1)
+        }
+        return out
+    }
+
+    @Test fun smaBasic() {
+        val s = Indicators.sma(doubleArrayOf(1.0, 2.0, 3.0, 4.0, 5.0), 3)
+        assertTrue(s[1].isNaN())
+        assertEquals(2.0, s[2], 1e-9)
+        assertEquals(4.0, s[4], 1e-9)
+    }
+
+    @Test fun rsiMonotonic() {
+        val up = Indicators.rsi(DoubleArray(40) { 100.0 + it })
+        assertEquals(100.0, up[39], 1e-9)
+        val down = Indicators.rsi(DoubleArray(40) { 100.0 - it })
+        assertEquals(0.0, down[39], 1e-9)
+        assertTrue(up[13].isNaN())
+    }
+
+    @Test fun rsiWilderKnownValue() {
+        val c = doubleArrayOf(
+            44.34, 44.09, 44.15, 43.61, 44.33, 44.83, 45.10, 45.42, 45.84, 46.08,
+            45.89, 46.03, 45.61, 46.28, 46.28, 46.00,
+        )
+        val r = Indicators.rsi(c)
+        assertEquals(70.4641, r[14], 1e-3)
+        assertEquals(66.2496, r[15], 1e-3)
+    }
+
+    @Test fun wilsonBounds() {
+        val (lo, hi) = Indicators.wilson(5, 10)
+        assertTrue(lo < 0.5 && hi > 0.5)
+        assertEquals(0.0 to 1.0, Indicators.wilson(0, 0))
+    }
+
+    @Test fun maOrderAndTrend() {
+        assertEquals("종가>5>20>60>120", Indicators.maOrder(10.0, 9.0, 8.0, 7.0, 6.0))
+        assertEquals("120>60>20>5>종가", Indicators.maOrder(1.0, 2.0, 3.0, 4.0, 5.0))
+        assertEquals("역배열", Indicators.trend(1.0, 2.0, 3.0, 4.0))
+        assertEquals("혼조", Indicators.trend(3.0, 2.0, 4.0, 1.0))
+    }
+
+    @Test fun steadyUptrendHandCountedAndBaselineMatchesUniverse() {
+        val a = Analyzer.analyze(series(300) { 100.0 + it }, months = 12, targetPct = 2.1)
+        assertEquals(MatchMode.EXACT, a.week.mode)
+        assertEquals(MatchMode.EXACT, a.month.mode)
+        assertEquals("정배열", a.today.trend)
+        assertEquals(3, a.today.rsiBucket)
+        assertEquals(176, a.week.n)
+        assertEquals(176, a.week.baselineN)
+        assertEquals(20, a.week.hits)
+        assertEquals(20.0 / 176, a.week.hitProb, 1e-9)
+        assertEquals(a.week.hitProb, a.week.baselineHitProb, 1e-9)
+        assertEquals(0.0, a.week.edge!!, 1e-9)
+        assertEquals(1.0, a.week.upProb, 1e-9)
+        assertEquals(1, a.week.clusters)
+    }
+
+    @Test fun windowLimitsSamples() {
+        val a = Analyzer.analyze(series(300) { 100.0 + it }, months = 3, targetPct = 0.0)
+        val last = LocalDate.of(2020, 1, 1).plusDays(299)
+        val start = last.minusMonths(3)
+        val expected = (0 until 299).count { LocalDate.of(2020, 1, 1).plusDays(it.toLong()) >= start && it + 5 <= 299 }
+        assertEquals(expected, a.week.n)
+        assertEquals(1.0, a.week.hitProb, 1e-9)
+    }
+
+    @Test fun oneMonthWeekdaySeriesKeepsWeekExact() {
+        val a = Analyzer.analyze(weekdaySeries(200) { 100.0 + it }, months = 1, targetPct = 0.0)
+        assertEquals(MatchMode.EXACT, a.week.mode)
+        assertTrue(a.week.n >= 10)
+        assertTrue(a.month.n <= 2)
+    }
+
+    @Test fun sanitizesUnsortedDuplicatesAndInvalidPrices() {
+        val clean = series(220) { 100.0 + it }
+        val dirty = clean.reversed() + listOf(
+            Candle(clean[10].date, Double.NaN),
+            Candle(clean[20].date, -50.0),
+            Candle(clean[30].date, 0.0),
+            Candle(clean[40].date, Double.POSITIVE_INFINITY),
+            Candle(clean[50].date, clean[50].close),
+        )
+        val aClean = Analyzer.analyze(clean, months = 6, targetPct = 1.0)
+        val aDirty = Analyzer.analyze(dirty, months = 6, targetPct = 1.0)
+        assertEquals(aClean.asOf, aDirty.asOf)
+        assertEquals(aClean.week.n, aDirty.week.n)
+        assertEquals(aClean.week.hitProb, aDirty.week.hitProb, 1e-9)
+    }
+
+    @Test fun minimumLengthBoundary145Fails146Succeeds() {
+        assertThrows(InsufficientDataException::class.java) {
+            Analyzer.analyze(emptyList(), 12, 5.0)
+        }
+        assertThrows(InsufficientDataException::class.java) {
+            Analyzer.analyze(series(145) { 100.0 + it }, 12, 5.0)
+        }
+        val ok = Analyzer.analyze(series(146) { 100.0 + it }, 12, 5.0)
+        assertTrue(ok.week.n > 0)
+    }
+
+    @Test fun invalidParamsThrow() {
+        val s = series(200) { 100.0 + it }
+        assertThrows(IllegalArgumentException::class.java) { Analyzer.analyze(s, 0, 5.0) }
+        assertThrows(IllegalArgumentException::class.java) { Analyzer.analyze(s, -3, 5.0) }
+        assertThrows(IllegalArgumentException::class.java) { Analyzer.analyze(s, 12, Double.NaN) }
+        assertThrows(IllegalArgumentException::class.java) { Analyzer.analyze(s, 12, Double.POSITIVE_INFINITY) }
+        assertThrows(IllegalArgumentException::class.java) { Analyzer.analyze(s, 12, Double.NEGATIVE_INFINITY) }
+    }
+
+    @Test fun zeroSampleWhenTodayNeverOccurredBefore() {
+        // 250일 내내 꾸준히 오르다가 마지막 날만 급락 → 과거에 RSI 30 미만/역배열이 0건
+        val candles = series(250) { i ->
+            if (i < 249) 100.0 + i else 10.0
+        }
+        val a = Analyzer.analyze(candles, months = 12, targetPct = 3.0)
+        assertEquals(0, a.week.n)
+        assertTrue(a.week.baselineN > 0)
+        assertEquals(0.0, a.week.hitProb, 0.0)
+        assertNull(a.week.edge)
+        assertFalse(a.week.lowSample)
+        assertEquals(0.0, a.week.ciLow, 0.0)
+        assertEquals(1.0, a.week.ciHigh, 0.0)
+        // exact == 0 && loose == 0 이므로 억지로 LOOSE로 전환하지 않음
+        assertEquals(MatchMode.EXACT, a.week.mode)
+    }
+
+    @Test fun zeroSampleWhenShortMonthHasNo21TradingDays() {
+        // 2021년 2월 말 종료(평일 20일: 2021-02-01..2021-02-26) → 1개월(2021-01-26~) 포함해도
+        // 휴장일 반영해 1개월 내 20거래일 이하 구간 직접 구성
+        val base = weekdaySeries(170, start = LocalDate.of(2020, 6, 1)) { 100.0 + it }
+        // 마지막 25일 중 5일을 휴장일로 빼서 1개월 창 내 거래일이 18일만 남게 구성
+        val lastDate = base.last().date
+        val monthAgo = lastDate.minusMonths(1)
+        val trimmed = base.filterIndexed { idx, c ->
+            c.date < monthAgo || idx % 5 != 0 || idx == base.lastIndex
+        }
+        val a = Analyzer.analyze(trimmed, months = 1, targetPct = 1.0)
+        assertEquals(0, a.month.baselineN)
+        assertEquals(0, a.month.n)
+        assertNull(a.month.edge)
+    }
+
+    @Test fun lowSampleBoundary9Vs10() {
+        // 150일 상승(i=119..144 -> 1주 표본 26개). last-5-8 = 136부터 창을 자르면 n=9 vs n=10 확인 가능
+        // 대신 1달 창에서 n=9, n=10이 되도록 날짜 간격 조정:
+        // 총 150일: 마지막 날이 149. 1달(=21) 표본은 i=119..128 -> 정확히 10개!
+        val ten = Analyzer.analyze(series(150) { 100.0 + it }, months = 12, targetPct = 0.0)
+        assertEquals(10, ten.month.n)
+        assertFalse(ten.month.lowSample)
+
+        // 149일: 1달(=21) 표본은 i=119..127 -> 정확히 9개!
+        val nine = Analyzer.analyze(series(149) { 100.0 + it }, months = 12, targetPct = 0.0)
+        assertEquals(9, nine.month.n)
+        assertTrue(nine.month.lowSample)
+    }
+
+    @Test fun targetPctBoundariesZeroNegativeDecimalExtreme() {
+        // 완전 보합 시계열: 수익률 0.0%
+        val flat = series(200) { 100.0 }
+        val aZero = Analyzer.analyze(flat, months = 6, targetPct = 0.0)
+        assertEquals(1.0, aZero.week.hitProb, 1e-9) // ret(0.0) >= 0.0
+        assertEquals(0.0, aZero.week.upProb, 1e-9)  // ret(0.0) > 0.0 은 false
+
+        val aNeg = Analyzer.analyze(flat, months = 6, targetPct = -5.0)
+        assertEquals(1.0, aNeg.week.hitProb, 1e-9)
+
+        val aHuge = Analyzer.analyze(flat, months = 6, targetPct = 500.0)
+        assertEquals(0.0, aHuge.week.hitProb, 1e-9)
+
+        val aDec = Analyzer.analyze(series(200) { 100.0 + it }, months = 6, targetPct = 2.5)
+        assertTrue(aDec.week.hitProb in 0.0..1.0)
+    }
+
+    @Test fun allPeriodPresetsHaveMonotonicBaselineN() {
+        // 11년(약 2800 평일) 데이터
+        val longSeries = weekdaySeries(2800, start = LocalDate.of(2015, 1, 2)) { 100.0 + it * 0.1 }
+        val presets = listOf(1, 3, 6, 12, 60, 120)
+        val baseCounts = presets.map { m -> Analyzer.analyze(longSeries, months = m, targetPct = 1.0).week.baselineN }
+        for (i in 1 until baseCounts.size) {
+            assertTrue("Expected strictly increasing baselineN: $baseCounts", baseCounts[i] > baseCounts[i - 1])
+        }
+    }
+
+    @Test fun noFutureLeak() {
+        val a = Analyzer.analyze(series(300) { 100.0 + it }, 120, 0.0)
+        assertEquals(176, a.week.n)
+        assertEquals(160, a.month.n)
+    }
+
+    @Test fun pythonReferenceCrossCheck() {
+        val start = LocalDate.of(2022, 1, 1)
+        var price = 100.0
+        val candles = List(500) { i ->
+            val step = kotlin.math.sin(i * 0.13) * 1.8 + kotlin.math.cos(i * 0.047) * 1.1 + 0.06
+            price = maxOf(10.0, price + step)
+            val rounded = kotlin.math.round(price * 10000.0) / 10000.0
+            Candle(start.plusDays(i.toLong()), rounded)
+        }
+        val a = Analyzer.analyze(candles, months = 12, targetPct = 3.0)
+        assertEquals(59.9491526, a.today.rsi, 1e-5)
+        assertEquals("120>60>종가>5>20", a.today.maOrder)
+
+        assertEquals(MatchMode.LOOSE, a.week.mode)
+        assertEquals(57, a.week.n)
+        assertEquals(20, a.week.hits)
+        assertEquals(9, a.week.clusters)
+        assertEquals(361, a.week.baselineN)
+        assertEquals(0.350877193, a.week.hitProb, 1e-6)
+        assertEquals(0.578947368, a.week.upProb, 1e-6)
+        assertEquals(0.019419884, a.week.mean, 1e-6)
+        assertEquals(0.009036976, a.week.median, 1e-6)
+        assertEquals(-0.075940419, a.week.min, 1e-6)
+        assertEquals(0.125037702, a.week.max, 1e-6)
+        assertEquals(0.335180055, a.week.baselineHitProb, 1e-6)
+
+        assertEquals(MatchMode.LOOSE, a.month.mode)
+        assertEquals(57, a.month.n)
+        assertEquals(38, a.month.hits)
+        assertEquals(9, a.month.clusters)
+        assertEquals(345, a.month.baselineN)
+        assertEquals(0.666666667, a.month.hitProb, 1e-6)
+        assertEquals(0.701754386, a.month.upProb, 1e-6)
+        assertEquals(0.111603172, a.month.mean, 1e-6)
+        assertEquals(0.170955802, a.month.median, 1e-6)
+        assertEquals(-0.247468824, a.month.min, 1e-6)
+        assertEquals(0.431324716, a.month.max, 1e-6)
+        assertEquals(0.437681159, a.month.baselineHitProb, 1e-6)
+    }
+}
