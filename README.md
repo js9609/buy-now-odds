@@ -43,4 +43,4 @@ python3 tools/reference.py           # 파이썬 참조 구현 교차 검증
 
 ## 현재 상태
 
-**v0.1 구현·검증 완료** (M0~M5 완료, 단위 테스트 35건 통과, Debug/Release APK 빌드 확인). 다음 계획은 [docs/TODO.md](docs/TODO.md) 참고.
+**v0.2 사용성 고도화·검증 완료** (즐겨찾기 1탭 결과·설정 기억·한 줄 통계 요약·확률 비교 바·과거 유사일 내역·이평선 사다리·결과 공유·커스텀 아이콘, 단위 테스트 50건 통과, Debug/Release APK 빌드 확인). 다음 계획은 [docs/TODO.md](docs/TODO.md) 참고.
