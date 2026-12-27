@@ -5,11 +5,12 @@
 - **v0.2**: 즐겨찾기 1탭 바로 결과·기간/목표 자동 기억(`UserPrefsStore`)·한국 별칭 카탈로그·세션 메모리 캐시(TTL)·한 줄 통계 요약·확률 비교 바·과거 유사일 내역 펼치기·이평선 가격 사다리·결과 공유·DayNight 테마·적응형 아이콘, 단위 테스트 50건, Debug/Release APK 통과.
 - **v0.3**: 모바일 실사용성 리팩터링(첫 화면 2열 히어로 확률 카드·슬림 헤더·Step 2 하단 고정 CTA·Decimal+± 부호 토글·LazyRow 자동 스크롤·실비율 RSI 게이지·ErrorKind별 액션·소표본 넓히기 버튼·초보 용어·48dp 터치타겟), 단위 테스트 51건, Debug/Release APK 통과.
 - **v0.4**: 사용자 설정 보유기간(프리셋 3일~1년 + 직접 거래일, 1~4개 동시 분석·영구 저장) 및 한글·영문 종목명 검색(네이버 금융 자동완성 2단 폴백 + 야후 검색 병합 + 1탭 구글 티커 찾기 폴백), 단위 테스트 55건, 서명 APK(`6.35 MB`) 검증 완료.
+- **v0.5**: 다중 지표 자유 선택(기본 MA+RSI + 옵션 MACD·볼린저밴드·거래량 비율, 4+ 지표 경고·1탭 복구, v2 거래량 캐시, 적응형 MACD 포맷·실비율 볼린저/거래량 게이지), 단위 테스트 62건, 서명 APK 검증 완료.
 
 ## 결정
-- 지표는 MA(5/20/60/120) + RSI(14)만. 기본 보유기간 1주=5거래일·1달=21거래일, 사용자 설정은 `1..365` 거래일(최대 4개).
-- 로컬 캐시/설정은 Room 대신 동기화 + 임시파일 원자 교체 파일 스토어(`FilePriceCache`, `RecentSymbolsStore`, `UserPrefsStore`) 채택.
-- `EXACT → LOOSE` 폴백은 보유기간별 **독립 판정**(`exact < 10 && loose > exact`일 때만 전환).
+- 기본 지표는 MA(5/20/60/120) + RSI(14), 옵션으로 MACD(12,26,9)·볼린저(20,±2σ)·거래량 비율(20일) 자유 ON/OFF. 기본 보유기간 1주=5거래일·1달=21거래일, 사용자 설정은 `1..365` 거래일(최대 4개).
+- 로컬 캐시/설정은 Room 대신 동기화 + 임시파일 원자 교체 파일 스토어(`FilePriceCache` v2, `RecentSymbolsStore`, `UserPrefsStore`) 채택.
+- `EXACT → LOOSE` 폴백은 보유기간별 **독립 판정**(`exact < 10 && loose > exact`), 모든 지표에서 `EXACT ⊆ LOOSE` 상위 집합 불변식 유지.
 - `adjclose`가 존재하는 종목은 과거 봉에서 비수정 `close` 혼용 금지(분할/배당 스파이크 방지; 마지막 봉만 허용).
 
 ## 교훈/함정 (리뷰·QA에서 발견)
@@ -17,6 +18,7 @@
 - **Android `org.json` 함정**: 명시적 JSON `null`에 `optString()`이 `"null"`을 반환 → `isNull(key)` 체크 필수.
 - **블로킹 HTTP 취소**: `Job.invokeOnCompletion` 대신 `CancelToken`을 ViewModel에 보관해 즉시 플래그 설정 + `ioDispatcher`에서 `disconnect()` 호출.
 - **세션 메모리 캐시**: TTL 적용 및 `stale = true` 제외 필수. 캐시 히트 시에도 진행 중이던 이전 `fetchJob`/`fetchToken` 취소 및 `fetchSeq` 증가 필수.
-- **비동기 `init` vs 저장 경합**: `UserPrefsStore` 저장은 `initJob?.join()` + `Mutex`로 직렬화하고, 기간/목표/보유기간/즐겨찾기 변경 플래그를 분리해 초기 로드 전 덮어쓰기 방지.
-- **포맷/요약/UI**: `DecimalFormat` 싱글톤 대신 `String.format(Locale.US, ...)` 사용, 요약·배지 임계값(`3.0%p`) 단일 상수 공유, `baselineN == 0`은 "비슷한 날 없음"이 아닌 "분석 기간 부족"으로 분기, RSI 게이지 눈금은 실제 비율(`30/50/70`) 배치, 적응형 아이콘 전경은 중심 반경 31dp 이내, 다크모드는 `LocalOddsColors` + `values-night/themes.xml` 적용.
-- **네이버 자동완성 파서 분기 순서**: ① 지수(`category=index`) → ② 코인(`FDUSD` 등 접미어 보존) → ③ 한국 종목(6자리 코드 검증, `KONEX` 제외) → ④ 미국 종목(`nationCode == "USA"` 또는 미국 거래소 한정, 비미국 `/worldstock/` 오매핑 차단) 순서를 지켜야 국내 지수(`nationCode=KOR`)가 `.KS` 주식으로 오분류되지 않는다.
+- **비동기 `init` vs 저장 경합**: `UserPrefsStore` 저장은 `initJob?.join()` + `Mutex`로 직렬화하고, 기간/목표/보유기간/지표/즐겨찾기 변경 플래그를 분리해 초기 로드 전 덮어쓰기 방지.
+- **포맷/요약/UI**: `DecimalFormat` 대신 `String.format(Locale.US, ...)` 사용, MACD는 가격 스케일 적응형 포맷(`formatSignedNumber`), `baselineN == 0`은 "분석 기간 부족"으로 분기, 게이지 경계선은 다크모드 가시성을 위해 `onSurface(0.5)` 2dp 사용, 적응형 아이콘 전경은 중심 반경 31dp 이내.
+- **네이버 자동완성 파서 분기 순서**: ① 지수 → ② 코인(`FDUSD` 접미어 보존) → ③ 한국 종목(6자리 검증, `KONEX` 제외) → ④ 미국 종목(`USA`/미국 거래소 한정).
+- **다중 지표 함정**: 거래량 `LOOSE`가 `EXACT`를 포함하려면 4구간(`<0.7/0.7~1.0/1.0~1.5/≥1.5`) 필요; 볼린저 보합 판정은 가격 비례 상대 오차(`abs(m)*1e-10`) 필수; Yahoo 동일 날짜 스냅샷 중복 시 기존 유효 거래량 보존 필수.
