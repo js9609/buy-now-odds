@@ -418,4 +418,46 @@ class MainViewModelTest {
         assertEquals(ErrorKind.INSUFFICIENT_HISTORY, vmShort.state.value.errorKind)
         assertTrue(vmShort.state.value.errorMessage!!.contains("데이터가 너무 적어요"))
     }
+
+    @Test fun horizonToggleCustomAddMin1Max4AndPersistence() = runTest(testDispatcher) {
+        val prefsFile = tempFolder.newFile("prefs_h_vm.tsv")
+        val prefsStore = UserPrefsStore(prefsFile)
+        val http = object : HttpClient {
+            override fun get(url: String, cancelToken: CancelToken?): String = yahooSeriesJson(days = 320)
+        }
+        val vm = MainViewModel(PriceRepository(http), prefsStore = prefsStore, ioDispatcher = testDispatcher, searchDebounceMs = 0L)
+        vm.selectSymbol(SymbolItem("AAPL", "애플", Market.US), openResultImmediately = true)
+        advanceUntilIdle()
+        assertEquals(listOf(5, 21), vm.state.value.analysis!!.horizons.map { it.horizonDays })
+
+        // 63일(3달) 추가 & 즉시 재계산
+        vm.toggleHorizon(63)
+        assertEquals(listOf(5, 21, 63), vm.state.value.selectedHorizons)
+        assertEquals(listOf(5, 21, 63), vm.state.value.analysis!!.horizons.map { it.horizonDays })
+
+        // 직접 입력 15거래일 추가 → 4개 도달
+        vm.onCustomHorizonChange("15")
+        assertTrue(vm.addCustomHorizon())
+        assertEquals(listOf(5, 15, 21, 63), vm.state.value.selectedHorizons)
+
+        // 5번째 추가 시도 → 최대 4개 안내 후 차단
+        vm.toggleHorizon(126)
+        assertEquals(listOf(5, 15, 21, 63), vm.state.value.selectedHorizons)
+        assertNotNull(vm.state.value.horizonHint)
+
+        // 최소 1개 유지 가드
+        vm.toggleHorizon(5)
+        vm.toggleHorizon(15)
+        vm.toggleHorizon(21)
+        assertEquals(listOf(63), vm.state.value.selectedHorizons)
+        vm.toggleHorizon(63)
+        assertEquals(listOf(63), vm.state.value.selectedHorizons)
+        assertNotNull(vm.state.value.horizonHint)
+
+        // 설정 저장 후 재시작 복원 검증
+        advanceUntilIdle()
+        val vmReloaded = MainViewModel(PriceRepository(http), prefsStore = prefsStore, ioDispatcher = testDispatcher, searchDebounceMs = 0L)
+        advanceUntilIdle()
+        assertEquals(listOf(63), vmReloaded.state.value.selectedHorizons)
+    }
 }

@@ -93,6 +93,92 @@ object PriceParsers {
         return out
     }
 
+    private val krStockCodePattern = Regex("^[0-9A-Z]{6}(\\.K[SQ])?$")
+    private val usExchangeCodes = setOf("NASDAQ", "NYSE", "AMEX", "NMS", "NYQ", "ASE", "NAS", "NYS", "AMS")
+
+    /**
+     * 네이버 증권 자동완성 JSON 파싱 (m.stock.naver.com/front-api/search/autoComplete 및 ac.stock.naver.com/ac 공용).
+     * 분기 순서: ① 지수 → ② 암호화폐 → ③ 국내 주식/ETF(코스피 .KS / 코스닥 .KQ) → ④ 미국 주식/ETF.
+     */
+    fun parseNaverAutoCompleteJson(json: String): List<SymbolItem> {
+        val root = runCatching { JSONObject(json) }.getOrNull() ?: return emptyList()
+        val items = root.optJSONObject("result")?.optJSONArray("items")
+            ?: root.optJSONArray("items")
+            ?: return emptyList()
+
+        val out = ArrayList<SymbolItem>(items.length())
+        for (i in 0 until items.length()) {
+            val item = items.optJSONObject(i) ?: continue
+            val code = item.optCleanString("code")
+            val name = item.optCleanString("name").ifBlank { code }
+            if (code.isEmpty()) continue
+
+            val typeName = item.optCleanString("typeName")
+            val typeCode = item.optCleanString("typeCode").uppercase(Locale.ROOT)
+            val nationCode = item.optCleanString("nationCode").uppercase(Locale.ROOT)
+            val category = item.optCleanString("category").lowercase(Locale.ROOT)
+            val url = item.optCleanString("url").lowercase(Locale.ROOT)
+
+            val mapped: Pair<String, Market>? = when {
+                // 1) 국내/해외 주요 지수 (국내 지수도 nationCode=KOR, typeCode=KOSPI를 가지므로 주식보다 먼저 판별)
+                category == "index" || url.contains("/index/") -> {
+                    val upper = code.uppercase(Locale.ROOT)
+                    val idxSym = when {
+                        upper == "KOSPI" -> "^KS11"
+                        upper == "KOSDAQ" -> "^KQ11"
+                        upper == "IXIC" || upper == ".IXIC" || upper == "NASDAQ" -> "^IXIC"
+                        upper == "SPX" || upper == ".INX" || upper == "GSPC" -> "^GSPC"
+                        upper == "DJI" || upper == ".DJI" -> "^DJI"
+                        upper.startsWith("^") -> upper
+                        else -> null
+                    }
+                    idxSym?.let { it to Market.INDEX }
+                }
+                // 2) 암호화폐 (구분자 없는 FDUSD/PYUSD 손상 방지)
+                category == "coin" || category == "crypto" || url.contains("/crypto/") -> {
+                    val base = code.uppercase(Locale.ROOT)
+                        .substringBefore('.')
+                        .removePrefix("KRW-").removePrefix("USD-")
+                        .removeSuffix("-KRW").removeSuffix("_KRW")
+                        .removeSuffix("-USD").removeSuffix("_USD")
+                    if (base.isNotEmpty() && base.all { it.isLetterOrDigit() }) "$base-USD" to Market.CRYPTO else null
+                }
+                // 3) 국내 주식 / ETF / ETN (KONEX 제외, 6자리 코드 검증으로 채권/선물/지수 오분류 차단)
+                typeCode != "KONEX" && (
+                    nationCode == "KOR" || url.startsWith("/domestic/stock/") ||
+                        typeCode == "KOSPI" || typeCode == "KOSDAQ" ||
+                        typeName.contains("코스피") || typeName.contains("코스닥")
+                    ) -> {
+                    val cleanCode = code.uppercase(Locale.ROOT)
+                    if (!krStockCodePattern.matches(cleanCode)) {
+                        null
+                    } else {
+                        val isKosdaq = typeCode == "KOSDAQ" || typeName.contains("코스닥")
+                        val suffix = if (isKosdaq) ".KQ" else ".KS"
+                        val yahooSym = if (cleanCode.endsWith(".KS") || cleanCode.endsWith(".KQ")) cleanCode else "$cleanCode$suffix"
+                        yahooSym to Market.KR
+                    }
+                }
+                // 4) 미국 주식 / ETF (일본·홍콩·중국 등 비미국 worldstock 오분류 차단)
+                nationCode == "USA" || (
+                    nationCode.isEmpty() && (
+                        typeCode in usExchangeCodes ||
+                            typeName.contains("나스닥") || typeName.contains("뉴욕") || typeName.contains("아멕스")
+                        )
+                    ) -> {
+                    val yahooUs = code.uppercase(Locale.ROOT).replace('.', '-').replace('/', '-')
+                    if (yahooUs.isNotEmpty() && SymbolCatalog.isTickerLike(yahooUs)) yahooUs to Market.US else null
+                }
+                else -> null
+            }
+
+            if (mapped != null) {
+                out.add(SymbolItem(mapped.first, name, mapped.second))
+            }
+        }
+        return out
+    }
+
     /** Stooq CSV (Date,Open,High,Low,Close,Volume) 파싱. UTF-8 BOM 대응. */
     fun parseStooqCsv(csv: String): List<Candle> {
         val lines = csv.lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.toList()

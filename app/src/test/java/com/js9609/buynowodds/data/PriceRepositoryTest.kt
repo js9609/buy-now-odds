@@ -221,16 +221,20 @@ class PriceRepositoryTest {
         val local = repo.searchSymbols("삼성")
         assertEquals("005930.KS", local.first().symbol)
 
-        val manyQuotes = (1..15).joinToString(",") { i ->
+        val manyQuotes = (1..20).joinToString(",") { i ->
             """{"symbol":"SYM$i","shortname":"Name $i","quoteType":"EQUITY"}"""
         }
         val onlineHttp = object : HttpClient {
             override fun get(url: String, cancelToken: CancelToken?): String =
-                """{"quotes":[{"symbol":"aapl","shortname":"Apple Dup","quoteType":"EQUITY"},$manyQuotes]}"""
+                if (url.contains("yahoo.com")) {
+                    """{"quotes":[{"symbol":"aapl","shortname":"Apple Dup","quoteType":"EQUITY"},$manyQuotes]}"""
+                } else {
+                    """{"result":{"items":[]}}"""
+                }
         }
         val onlineRepo = PriceRepository(onlineHttp, cache = null)
         val merged = onlineRepo.searchSymbols("aapl")
-        assertTrue(merged.size <= 12)
+        assertTrue(merged.size <= 15)
         assertEquals(1, merged.count { it.symbol.equals("AAPL", ignoreCase = true) })
         assertNotNull(merged.firstOrNull { it.symbol == "SYM1" })
     }
@@ -305,5 +309,63 @@ class PriceRepositoryTest {
         val res = PriceRepository(http, cache = null).getHistory("AAPL")
         assertEquals("Stooq", res.source)
         assertEquals(3, res.candles.size)
+    }
+
+    @Test fun parseNaverAutoCompleteMapsKoreanKospiKosdaqUsIndexAndCrypto() {
+        val naverJson = """
+            {
+              "result": {
+                "items": [
+                  { "code": "012450", "name": "한화에어로스페이스", "typeName": "코스피", "nationCode": "KOR", "url": "/domestic/stock/012450/total" },
+                  { "code": "277810", "name": "레인보우로보틱스", "typeName": "코스닥", "nationCode": "KOR", "url": "/domestic/stock/277810/total" },
+                  { "code": "123456", "name": "코넥스종목", "typeCode": "KONEX", "nationCode": "KOR", "url": "/domestic/stock/123456/total" },
+                  { "code": "PLTR", "name": "팔란티어 테크놀로지스", "typeCode": "NASDAQ", "nationCode": "USA", "url": "/worldstock/stock/PLTR.O/total" },
+                  { "code": "BRK/B", "name": "버크셔 해서웨이 B", "typeCode": "NYSE", "nationCode": "USA", "url": "/worldstock/stock/BRK.B/total" },
+                  { "code": "7203", "name": "도요타자동차", "typeCode": "TYO", "nationCode": "JPN", "url": "/worldstock/stock/7203.T/total" },
+                  { "code": "KOSPI", "name": "코스피", "typeCode": "KOSPI", "nationCode": "KOR", "category": "index", "url": "/domestic/index/KOSPI/total" },
+                  { "code": "BTC", "name": "비트코인", "category": "coin", "url": "/crypto/UPBIT/BTC" },
+                  { "code": "FDUSD", "name": "퍼스트디지털USD", "category": "coin", "url": "/crypto/BINANCE/FDUSD" }
+                ]
+              }
+            }
+        """.trimIndent()
+        val parsed = PriceParsers.parseNaverAutoCompleteJson(naverJson)
+        assertEquals(
+            listOf("012450.KS", "277810.KQ", "PLTR", "BRK-B", "^KS11", "BTC-USD", "FDUSD-USD"),
+            parsed.map { it.symbol },
+        )
+        assertEquals(
+            listOf(Market.KR, Market.KR, Market.US, Market.US, Market.INDEX, Market.CRYPTO, Market.CRYPTO),
+            parsed.map { it.market },
+        )
+        assertEquals("한화에어로스페이스", parsed[0].name)
+        assertEquals("팔란티어 테크놀로지스", parsed[2].name)
+    }
+
+    @Test fun searchSymbolsResolvesKoreanNameViaNaverPrimaryAndLegacyAcFallback() {
+        val http = object : HttpClient {
+            override fun get(url: String, cancelToken: CancelToken?): String = when {
+                url.contains("front-api/search/autoComplete") -> throw IOException("429")
+                url.contains("ac.stock.naver.com") ->
+                    """{"items":[{"code":"012450","name":"한화에어로스페이스","typeCode":"KOSPI","nationCode":"KOR"}]}"""
+                else -> """{"quotes":[]}"""
+            }
+        }
+        val repo = PriceRepository(http, cache = null)
+        val res = repo.searchSymbols("한화에어로")
+        assertEquals("012450.KS", res.first().symbol)
+        assertEquals("한화에어로스페이스", res.first().name)
+    }
+
+    @Test fun userPrefsStorePersistsHorizonsAndHandlesLegacyFileWithoutHLine() {
+        val file = tempFolder.newFile("prefs_horizons.tsv")
+        val store = UserPrefsStore(file)
+        store.save(UserPrefs(months = 60, targetPct = 5.0, horizons = listOf(63, 3, 252, 15)))
+        val loaded = store.load()
+        assertEquals(listOf(3, 15, 63, 252), loaded.horizons)
+
+        // 기존 v0.3 파일(H 줄 없음)은 기본 [5, 21]로 안전 복원
+        file.writeText("M\t12\nT\t5.0\n")
+        assertEquals(listOf(5, 21), store.load().horizons)
     }
 }

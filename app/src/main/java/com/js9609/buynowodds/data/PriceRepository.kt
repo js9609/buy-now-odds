@@ -160,29 +160,66 @@ class PriceRepository(
         )
     }
 
-    /** 로컬 인기 종목 + 원격 Yahoo 검색을 병합한다. 오프라인이면 로컬 결과만 반환. */
+    /**
+     * 로컬 인기 종목 + 네이버 증권 자동완성(한글/영문 전 종목·ETF·해외주식) + Yahoo 글로벌 검색을 병합한다.
+     * 티커를 몰라도 종목명만으로 한국·미국·코인 종목을 바로 찾을 수 있다.
+     */
     fun searchSymbols(query: String, cancelToken: CancelToken? = null): List<SymbolItem> {
         val trimmed = query.trim()
         val local = SymbolCatalog.filterLocal(trimmed)
         if (trimmed.length < 2) return local
         checkNotCancelled(cancelToken)
 
-        val remote = try {
-            val encoded = URLEncoder.encode(trimmed, "UTF-8")
-            val url = "https://query1.finance.yahoo.com/v1/finance/search?q=$encoded&quotesCount=8&newsCount=0"
-            PriceParsers.parseYahooSearchJson(http.get(url, cancelToken))
+        val encoded = URLEncoder.encode(trimmed, "UTF-8")
+        val hasKorean = trimmed.any { it in '\uAC00'..'\uD7A3' || it in '\u3131'..'\u318E' }
+
+        // 1) 네이버 증권 자동완성: 한국 주식/ETF 전체 + 미국 주식 한글명("팔란티어", "브로드컴" 등) 지원
+        val naver = fetchNaverSearch(encoded, cancelToken)
+        checkNotCancelled(cancelToken)
+
+        // 2) Yahoo 글로벌 검색: 영문 회사명/티커 검색 (한글 단독 검색이 이미 충분하면 불필요한 왕복 생략)
+        val yahoo = if (!hasKorean || naver.size < 3) {
+            try {
+                val url = "https://query1.finance.yahoo.com/v1/finance/search?q=$encoded&quotesCount=8&newsCount=0"
+                PriceParsers.parseYahooSearchJson(http.get(url, cancelToken))
+            } catch (e: RequestCancelledException) {
+                throw e
+            } catch (_: Throwable) {
+                emptyList()
+            }
+        } else {
+            emptyList()
+        }
+
+        val seen = HashSet<String>()
+        val merged = ArrayList<SymbolItem>(local.size + naver.size + yahoo.size)
+        for (item in local + naver + yahoo) {
+            if (seen.add(item.symbol.uppercase(Locale.ROOT))) merged.add(item)
+        }
+        return merged.take(15)
+    }
+
+    private fun fetchNaverSearch(encodedQuery: String, cancelToken: CancelToken?): List<SymbolItem> {
+        val primaryUrl =
+            "https://m.stock.naver.com/front-api/search/autoComplete?query=$encodedQuery&target=stock,index,coin"
+        try {
+            return PriceParsers.parseNaverAutoCompleteJson(http.get(primaryUrl, cancelToken))
+        } catch (e: RequestCancelledException) {
+            throw e
+        } catch (_: Throwable) {
+            // 1차 엔드포인트 오류 시에만 레거시 자동완성으로 폴백
+        }
+
+        checkNotCancelled(cancelToken)
+        val fallbackUrl =
+            "https://ac.stock.naver.com/ac?q=$encodedQuery&target=stock,index,coin&st=111"
+        return try {
+            PriceParsers.parseNaverAutoCompleteJson(http.get(fallbackUrl, cancelToken))
         } catch (e: RequestCancelledException) {
             throw e
         } catch (_: Throwable) {
             emptyList()
         }
-
-        val seen = HashSet<String>()
-        val merged = ArrayList<SymbolItem>(local.size + remote.size)
-        for (item in local + remote) {
-            if (seen.add(item.symbol.uppercase(Locale.ROOT))) merged.add(item)
-        }
-        return merged.take(12)
     }
 
     private fun fetchYahoo(symbol: String, cancelToken: CancelToken?): List<Candle> {

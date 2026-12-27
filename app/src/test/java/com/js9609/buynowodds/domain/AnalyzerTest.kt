@@ -112,15 +112,25 @@ class AnalyzerTest {
         assertEquals(aClean.week.hitProb, aDirty.week.hitProb, 1e-9)
     }
 
-    @Test fun minimumLengthBoundary145Fails146Succeeds() {
+    @Test fun minimumLengthBoundaryDependsOnShortestHorizon() {
         assertThrows(InsufficientDataException::class.java) {
             Analyzer.analyze(emptyList(), 12, 5.0)
         }
+        // 기본 [5, 21] → 최단 5일 기준 WARMUP(120)+5+5 = 130일 필요 (129 실패, 130 성공)
         assertThrows(InsufficientDataException::class.java) {
-            Analyzer.analyze(series(145) { 100.0 + it }, 12, 5.0)
+            Analyzer.analyze(series(129) { 100.0 + it }, 12, 5.0)
         }
-        val ok = Analyzer.analyze(series(146) { 100.0 + it }, 12, 5.0)
-        assertTrue(ok.week.n > 0)
+        val okDefault = Analyzer.analyze(series(130) { 100.0 + it }, 12, 5.0)
+        assertTrue(okDefault.week.n > 0)
+        assertEquals(0, okDefault.month.n) // 21일 표본은 0건이지만 5일 결과는 정상 제공
+
+        // 단일 21일 지정 시 WARMUP(120)+21+5 = 146일 필요
+        assertThrows(InsufficientDataException::class.java) {
+            Analyzer.analyze(series(145) { 100.0 + it }, 12, 5.0, horizonDays = listOf(21))
+        }
+        val ok21 = Analyzer.analyze(series(146) { 100.0 + it }, 12, 5.0, horizonDays = listOf(21))
+        assertEquals(1, ok21.horizons.size)
+        assertTrue(ok21.horizons[0].n > 0)
     }
 
     @Test fun invalidParamsThrow() {
@@ -221,7 +231,8 @@ class AnalyzerTest {
             val rounded = kotlin.math.round(price * 10000.0) / 10000.0
             Candle(start.plusDays(i.toLong()), rounded)
         }
-        val a = Analyzer.analyze(candles, months = 12, targetPct = 3.0)
+        val a = Analyzer.analyze(candles, months = 12, targetPct = 3.0, horizonDays = listOf(63, 5, 21, 5))
+        assertEquals(listOf(5, 21, 63), a.horizons.map { it.horizonDays })
         assertEquals(59.9491526, a.today.rsi, 1e-5)
         assertEquals("120>60>종가>5>20", a.today.maOrder)
 
@@ -250,6 +261,16 @@ class AnalyzerTest {
         assertEquals(-0.247468824, a.month.min, 1e-6)
         assertEquals(0.431324716, a.month.max, 1e-6)
         assertEquals(0.437681159, a.month.baselineHitProb, 1e-6)
+
+        val qtr = a.statsFor(63)!!
+        assertEquals(MatchMode.LOOSE, qtr.mode)
+        assertEquals(55, qtr.n)
+        assertEquals(23, qtr.hits)
+        assertEquals(8, qtr.clusters)
+        assertEquals(303, qtr.baselineN)
+        assertEquals(0.418181818, qtr.hitProb, 1e-6)
+        assertEquals(0.981818182, qtr.touchProb, 1e-6)
+        assertEquals(0.458745875, qtr.baselineHitProb, 1e-6)
     }
 
     @Test fun sampleDaysMatchStatsAndAreNewestFirstWithNoFutureLeak() {

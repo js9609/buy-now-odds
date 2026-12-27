@@ -90,14 +90,21 @@ def subtract_months(d: dt.date, months: int) -> dt.date:
     return dt.date(y, m, min(d.day, max_day))
 
 
-def analyze(raw_candles: List[Tuple[dt.date, float]], months: int, target_pct: float) -> dict:
+def analyze(
+    raw_candles: List[Tuple[dt.date, float]],
+    months: int,
+    target_pct: float,
+    horizon_days: Tuple[int, ...] = (WEEK, MONTH),
+) -> dict:
     assert months > 0 and math.isfinite(target_pct)
+    clean_horizons = sorted(set(horizon_days))
+    assert clean_horizons and all(1 <= h <= 365 for h in clean_horizons)
     dedup: Dict[dt.date, float] = {}
     for d, c in raw_candles:
         if math.isfinite(c) and c > 0.0:
             dedup[d] = c
     candles = sorted(dedup.items(), key=lambda kv: kv[0])
-    if len(candles) < WARMUP + MONTH + 5:
+    if len(candles) < WARMUP + clean_horizons[0] + 5:
         raise ValueError("insufficient data")
 
     closes = [c for _, c in candles]
@@ -146,6 +153,7 @@ def analyze(raw_candles: List[Tuple[dt.date, float]], months: int, target_pct: f
             prev = i
         median = 0.0 if n == 0 else (s_rets[n // 2] if n % 2 == 1 else (s_rets[n // 2 - 1] + s_rets[n // 2]) / 2)
         return {
+            "days": h,
             "mode": "LOOSE" if use_loose else "EXACT",
             "n": n,
             "hits": hits,
@@ -161,11 +169,11 @@ def analyze(raw_candles: List[Tuple[dt.date, float]], months: int, target_pct: f
             "baseline_n": len(base),
         }
 
+    horizons_out = {h: stats(h) for h in clean_horizons}
     return {
         "rsi": r[last],
         "ma_order": ma_order(closes[last], ma5[last], ma20[last], ma60[last], ma120[last]),
-        "week": stats(WEEK),
-        "month": stats(MONTH),
+        "horizons": horizons_out,
     }
 
 
@@ -181,4 +189,4 @@ def _demo_vector() -> List[Tuple[dt.date, float]]:
 
 
 if __name__ == "__main__":
-    print(analyze(_demo_vector(), months=12, target_pct=3.0))
+    print(analyze(_demo_vector(), months=12, target_pct=3.0, horizon_days=(5, 21, 63)))

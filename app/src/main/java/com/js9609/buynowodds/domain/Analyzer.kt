@@ -5,17 +5,30 @@ import java.time.LocalDate
 object Analyzer {
     const val WEEK = 5
     const val MONTH = 21
+    const val MIN_HORIZON_DAYS = 1
+    const val MAX_HORIZON_DAYS = 365
+    val DEFAULT_HORIZONS = listOf(WEEK, MONTH)
     const val MIN_SAMPLES = 10
     private const val WARMUP = 120
 
     /**
      * 오늘(마지막 캔들)과 같은 상태였던 과거 날짜를 [months]개월 구간에서 찾아
-     * 1주/1달 뒤 [targetPct]% 이상 오른 비율을 계산한다.
+     * 사용자가 선택한 [horizonDays](거래일) 뒤 [targetPct]% 이상 오른 비율을 계산한다.
      * 지표는 전체 이력으로 계산하고, 표본 날짜만 구간으로 제한한다(워밍업 확보).
      */
-    fun analyze(rawCandles: List<Candle>, months: Int, targetPct: Double): Analysis {
+    fun analyze(
+        rawCandles: List<Candle>,
+        months: Int,
+        targetPct: Double,
+        horizonDays: List<Int> = DEFAULT_HORIZONS,
+    ): Analysis {
         require(months > 0) { "months must be positive" }
         require(targetPct.isFinite()) { "targetPct must be finite" }
+        val cleanHorizons = horizonDays.distinct().sorted()
+        require(cleanHorizons.isNotEmpty()) { "horizonDays must not be empty" }
+        require(cleanHorizons.all { it in MIN_HORIZON_DAYS..MAX_HORIZON_DAYS }) {
+            "horizonDays must be in $MIN_HORIZON_DAYS..$MAX_HORIZON_DAYS"
+        }
 
         // 비정상 가격 제거 → 동일 날짜 중복 제거(나중 항목 유지) → 날짜 오름차순 정렬
         val dedup = LinkedHashMap<LocalDate, Double>(rawCandles.size)
@@ -28,8 +41,9 @@ object Analyzer {
             .sortedBy { it.key }
             .map { Candle(it.key, it.value) }
 
-        if (candles.size < WARMUP + MONTH + 5) {
-            throw InsufficientDataException("데이터가 너무 적어요 (최소 약 ${WARMUP + MONTH + 5}거래일 필요, 현재 ${candles.size}일)")
+        val minRequired = WARMUP + cleanHorizons.first() + 5
+        if (candles.size < minRequired) {
+            throw InsufficientDataException("데이터가 너무 적어요 (최소 약 ${minRequired}거래일 필요, 현재 ${candles.size}일)")
         }
         val closes = DoubleArray(candles.size) { candles[it].close }
         val ma5 = Indicators.sma(closes, 5)
@@ -93,7 +107,7 @@ object Analyzer {
                     returnRatio = r,
                     hit = r >= target,
                 )
-            }.asReversed() // 최신 유사일이 먼저 보이도록 내림차순
+            }.asReversed()
 
             val hits = rets.count { it >= target }
             val touch = idx.count { i -> (1..h).any { pctReturn(i, i + it) >= target } }
@@ -104,7 +118,6 @@ object Analyzer {
             var prev = -2
             for (i in idx) { if (i != prev + 1) clusters++; prev = i }
 
-            // 기준선도 반드시 같은 유효 모수(eligibleInWindow)에서 산출
             val base = eligibleInWindow.filter { it + h <= last }
             val baseHits = base.count { pctReturn(it, it + h) >= target }
 
@@ -138,8 +151,7 @@ object Analyzer {
             months = months,
             targetPct = targetPct,
             today = today,
-            week = stats(WEEK),
-            month = stats(MONTH),
+            horizons = cleanHorizons.map(::stats),
         )
     }
 }

@@ -24,6 +24,33 @@ object ResultFormatters {
         else -> "${months}개월"
     }
 
+    /** 보유 기간 짧은 라벨 (예: 3일, 1주일, 2주일, 1달, 3달, 6달, 1년, 15거래일). */
+    fun formatHorizonShort(days: Int): String = when (days) {
+        3 -> "3일"
+        5 -> "1주일"
+        10 -> "2주일"
+        21 -> "1달"
+        63 -> "3달"
+        126 -> "6달"
+        252 -> "1년"
+        else -> "${days}거래일"
+    }
+
+    /** 보유 기간 상세 제목 (예: "1주일 뒤 (5거래일)", 사용자 직접 입력 "15거래일 뒤"). */
+    fun formatHorizonTitle(days: Int): String = when (days) {
+        3 -> "3일 뒤 (3거래일)"
+        5 -> "1주일 뒤 (5거래일)"
+        10 -> "2주일 뒤 (10거래일)"
+        21 -> "1달 뒤 (21거래일)"
+        63 -> "3달 뒤 (63거래일)"
+        126 -> "6달 뒤 (126거래일)"
+        252 -> "1년 뒤 (252거래일)"
+        else -> "${days}거래일 뒤"
+    }
+
+    fun formatHorizonListShort(daysList: List<Int>): String =
+        daysList.joinToString("/") { formatHorizonShort(it) }
+
     fun formatNum(v: Double): String {
         val clean = if (abs(v) < 1e-9) 0.0 else v
         return if (clean == clean.toLong().toDouble()) clean.toLong().toString()
@@ -65,7 +92,7 @@ object ResultFormatters {
 
     /**
      * 매매 권유 없이 순수 과거 통계 사실만 대칭적으로 한 문장 요약한다.
-     * 소표본(lowSample)을 신뢰 요약으로 과장하지 않고, 1주/1달이 엇갈리면 두 방향을 모두 밝힌다.
+     * 사용자가 선택한 임의 개수(1~4개)의 보유 시점을 모두 공정하게 반영한다.
      */
     fun buildTakeawaySentence(analysis: Analysis): String {
         val period = formatMonths(analysis.months)
@@ -73,62 +100,88 @@ object ResultFormatters {
         val canWiden = Presets.nextWiderMonths(analysis.months) != null
         val widenHint = if (canWiden) " 기간을 넓혀 비교해 보세요." else ""
 
-        val w = analysis.week
-        val m = analysis.month
-
-        if (w.n == 0 && m.n == 0) {
+        val all = analysis.horizons
+        if (all.all { it.baselineN == 0 }) {
+            return "최근 ${period} 구간이 선택한 보유 시점(${formatHorizonListShort(all.map { it.horizonDays })})보다 짧아 결과를 확인할 수 없어요.$widenHint"
+        }
+        if (all.all { it.n == 0 }) {
             return "최근 ${period} 안에 오늘(${analysis.today.trend} · ${analysis.today.rsiLabel})과 비슷한 과거 날이 없었어요.$widenHint"
         }
 
-        val wReliable = w.n > 0 && !w.lowSample && w.edge != null
-        val mReliable = m.n > 0 && !m.lowSample && m.edge != null
-
-        if (!wReliable && !mReliable) {
-            val maxN = maxOf(w.n, m.n)
+        val reliable = all.filter { it.n > 0 && !it.lowSample && it.edge != null }
+        if (reliable.isEmpty()) {
+            val maxN = all.maxOf { it.n }
             return "최근 ${period} 중 비슷한 날이 ${maxN}일뿐이라 통계적 신뢰도가 낮아요.$widenHint"
         }
 
-        val wEdge = (w.edge ?: 0.0) * 100.0
-        val mEdge = (m.edge ?: 0.0) * 100.0
+        val hasUnreliableOther = reliable.size < all.size
+        val otherNote = if (hasUnreliableOther) " (일부 시점 표본 부족)" else ""
 
-        if (wReliable && mReliable) {
-            val wHigh = wEdge >= EDGE_THRESHOLD_PP
-            val wLow = wEdge <= -EDGE_THRESHOLD_PP
-            val mHigh = mEdge >= EDGE_THRESHOLD_PP
-            val mLow = mEdge <= -EDGE_THRESHOLD_PP
+        if (reliable.size == 1) {
+            val s = reliable.first()
+            val label = "${formatHorizonShort(s.horizonDays)} 뒤"
+            val edgePp = (s.edge ?: 0.0) * 100.0
             return when {
-                wHigh && mHigh ->
-                    "최근 ${period} 기준 1주(${formatEdgePp(wEdge)})·1달(${formatEdgePp(mEdge)}) 모두 목표(${target}) 달성률이 평소보다 높았어요."
-                wLow && mLow ->
-                    "최근 ${period} 기준 1주(${formatEdgePp(wEdge)})·1달(${formatEdgePp(mEdge)}) 모두 목표(${target}) 달성률이 평소보다 낮았어요."
-                wHigh && mLow ->
-                    "최근 ${period} 기준 1주 뒤는 평소보다 높았지만(${formatEdgePp(wEdge)}), 1달 뒤는 낮았어요(${formatEdgePp(mEdge)})."
-                wLow && mHigh ->
-                    "최근 ${period} 기준 1주 뒤는 평소보다 낮았지만(${formatEdgePp(wEdge)}), 1달 뒤는 높았어요(${formatEdgePp(mEdge)})."
-                mHigh ->
-                    "최근 ${period} 기준 비슷한 날 ${m.n}일에서 1달 뒤 목표(${target}) 달성률이 평소보다 ${formatEdgePp(mEdge)} 높았어요."
-                mLow ->
-                    "최근 ${period} 기준 비슷한 날 ${m.n}일에서 1달 뒤 목표(${target}) 달성률이 평소보다 ${formatEdgePp(mEdge)} 낮았어요."
-                wHigh ->
-                    "최근 ${period} 기준 비슷한 날 ${w.n}일에서 1주 뒤 목표(${target}) 달성률이 평소보다 ${formatEdgePp(wEdge)} 높았어요."
-                wLow ->
-                    "최근 ${period} 기준 비슷한 날 ${w.n}일에서 1주 뒤 목표(${target}) 달성률이 평소보다 ${formatEdgePp(wEdge)} 낮았어요."
+                edgePp >= EDGE_THRESHOLD_PP ->
+                    "최근 ${period} 기준 ${label} 목표(${target}) 달성률이 평소보다 ${formatAbsPp(edgePp)} 높았어요$otherNote."
+                edgePp <= -EDGE_THRESHOLD_PP ->
+                    "최근 ${period} 기준 ${label} 목표(${target}) 달성률이 평소보다 ${formatAbsPp(edgePp)} 낮았어요$otherNote."
                 else ->
-                    "최근 ${period} 기준 1주(${formatPct1(w.hitProb * 100)})·1달(${formatPct1(m.hitProb * 100)}) 모두 평소 평균과 큰 차이가 없었어요."
+                    "최근 ${period} 기준 ${label} 목표(${target}) 달성률은 ${formatPct1(s.hitProb * 100)}로 평소 평균(${formatPct1(s.baselineHitProb * 100)})과 큰 차이가 없었어요$otherNote."
             }
         }
 
-        val (label, stats, edgePp) = if (mReliable) Triple("1달 뒤", m, mEdge) else Triple("1주 뒤", w, wEdge)
-        val otherNote = if (mReliable) " (1주 표본 부족)" else " (1달 표본 부족)"
+        val highs = reliable.filter { (it.edge ?: 0.0) * 100.0 >= EDGE_THRESHOLD_PP }
+        val lows = reliable.filter { (it.edge ?: 0.0) * 100.0 <= -EDGE_THRESHOLD_PP }
+
         return when {
-            edgePp >= EDGE_THRESHOLD_PP ->
-                "최근 ${period} 기준 ${label} 목표(${target}) 달성률이 평소보다 ${formatEdgePp(edgePp)} 높았어요$otherNote."
-            edgePp <= -EDGE_THRESHOLD_PP ->
-                "최근 ${period} 기준 ${label} 목표(${target}) 달성률이 평소보다 ${formatEdgePp(edgePp)} 낮았어요$otherNote."
-            else ->
-                "최근 ${period} 기준 ${label} 목표(${target}) 달성률은 ${formatPct1(stats.hitProb * 100)}로 평소 평균(${formatPct1(stats.baselineHitProb * 100)})과 큰 차이가 없었어요$otherNote."
+            highs.size == reliable.size -> {
+                val detail = reliable.joinToString("/") {
+                    "${formatHorizonShort(it.horizonDays)}(${formatEdgePp((it.edge ?: 0.0) * 100.0)})"
+                }
+                "최근 ${period} 기준 ${detail} 모두 목표(${target}) 달성률이 평소보다 높았어요$otherNote."
+            }
+            lows.size == reliable.size -> {
+                val detail = reliable.joinToString("/") {
+                    "${formatHorizonShort(it.horizonDays)}(${formatEdgePp((it.edge ?: 0.0) * 100.0)})"
+                }
+                "최근 ${period} 기준 ${detail} 모두 목표(${target}) 달성률이 평소보다 낮았어요$otherNote."
+            }
+            highs.isNotEmpty() && lows.isNotEmpty() -> {
+                val best = highs.maxBy { it.edge ?: 0.0 }
+                val worst = lows.minBy { it.edge ?: 0.0 }
+                "최근 ${period} 기준 ${formatHorizonShort(best.horizonDays)} 뒤는 평소보다 높았지만(${formatEdgePp((best.edge ?: 0.0) * 100.0)}), ${formatHorizonShort(worst.horizonDays)} 뒤는 낮았어요(${formatEdgePp((worst.edge ?: 0.0) * 100.0)})$otherNote."
+            }
+            highs.isNotEmpty() -> {
+                val best = highs.maxBy { it.edge ?: 0.0 }
+                val bestAbs = formatAbsPp((best.edge ?: 0.0) * 100.0)
+                val detail = highs.joinToString("/") { "${formatHorizonShort(it.horizonDays)} 뒤" }
+                if (highs.size == 1) {
+                    "최근 ${period} 기준 ${detail}에서 목표(${target}) 달성률이 평소보다 ${bestAbs} 높았어요$otherNote."
+                } else {
+                    "최근 ${period} 기준 ${detail}에서 목표(${target}) 달성률이 평소보다 높았어요 (최대 +${bestAbs})$otherNote."
+                }
+            }
+            lows.isNotEmpty() -> {
+                val worst = lows.minBy { it.edge ?: 0.0 }
+                val worstAbs = formatAbsPp((worst.edge ?: 0.0) * 100.0)
+                val detail = lows.joinToString("/") { "${formatHorizonShort(it.horizonDays)} 뒤" }
+                if (lows.size == 1) {
+                    "최근 ${period} 기준 ${detail}에서 목표(${target}) 달성률이 평소보다 ${worstAbs} 낮았어요$otherNote."
+                } else {
+                    "최근 ${period} 기준 ${detail}에서 목표(${target}) 달성률이 평소보다 낮았어요 (최대 ${worstAbs} 낮음)$otherNote."
+                }
+            }
+            else -> {
+                val detail = reliable.joinToString("/") {
+                    "${formatHorizonShort(it.horizonDays)}(${formatPct1(it.hitProb * 100)})"
+                }
+                "최근 ${period} 기준 ${detail} 모두 평소 평균과 큰 차이가 없었어요$otherNote."
+            }
         }
     }
+
+    private fun formatAbsPp(pp: Double): String = "${String.format(Locale.US, "%.1f", abs(pp))}%p"
 
     /** 카카오톡·메모 등에 붙여넣기 좋은 정직한 결과 공유 텍스트를 생성한다. */
     fun buildShareText(symbol: SymbolItem, analysis: Analysis): String = buildString {
@@ -141,8 +194,9 @@ object ResultFormatters {
         appendLine("기간: 최근 ${formatMonths(analysis.months)} · 목표: ${formatTargetPct(analysis.targetPct)}")
         appendLine("오늘 상태(${analysis.asOf}): ${analysis.today.trend} (${analysis.today.maOrder}), RSI(14) ${String.format(Locale.US, "%.1f", analysis.today.rsi)}")
         appendLine()
-        appendLine(formatShareLine("1주일 뒤(5거래일)", analysis.week))
-        appendLine(formatShareLine("1달 뒤(21거래일)", analysis.month))
+        for (h in analysis.horizons) {
+            appendLine(formatShareLine(formatHorizonTitle(h.horizonDays), h))
+        }
         appendLine()
         append("※ 과거 데이터 기반 단순 통계이며 투자 권유가 아닙니다.")
     }

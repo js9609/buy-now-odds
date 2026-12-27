@@ -66,6 +66,7 @@ class MainViewModel(
 
     private var userChangedMonths = false
     private var userChangedTarget = false
+    private var userChangedHorizons = false
     private var userChangedFavorites = false
 
     private fun cancelTokenOffMain(token: CancelToken?) {
@@ -109,6 +110,17 @@ class MainViewModel(
                             val validMonths = loadedPrefs.months.takeIf { it in Presets.months } ?: 12
                             if (validMonths != next.months) {
                                 next = next.copy(months = validMonths)
+                                configApplied = true
+                            }
+                        }
+                        if (!userChangedHorizons) {
+                            val validHorizons = loadedPrefs.horizons
+                                .filter { it in Analyzer.MIN_HORIZON_DAYS..Analyzer.MAX_HORIZON_DAYS }
+                                .distinct()
+                                .sorted()
+                                .take(Presets.MAX_SELECTED_HORIZONS)
+                            if (validHorizons.isNotEmpty() && validHorizons != next.selectedHorizons) {
+                                next = next.copy(selectedHorizons = validHorizons)
                                 configApplied = true
                             }
                         }
@@ -234,6 +246,7 @@ class MainViewModel(
                 analysis = null,
                 errorMessage = null,
                 errorKind = null,
+                horizonHint = null,
             )
         }
         if (recentStore != null) {
@@ -300,6 +313,109 @@ class MainViewModel(
         }
     }
 
+    /** 보유 기간(거래일) 칩 토글: 최소 1개 ~ 최대 4개 동시 비교. */
+    fun toggleHorizon(days: Int) {
+        if (days !in Analyzer.MIN_HORIZON_DAYS..Analyzer.MAX_HORIZON_DAYS) return
+        val cur = _state.value
+        val exists = days in cur.selectedHorizons
+        if (exists) {
+            if (cur.selectedHorizons.size <= 1) {
+                _state.update { it.copy(horizonHint = "최소 1개 시점은 선택되어 있어야 해요.") }
+                return
+            }
+            userChangedHorizons = true
+            val next = cur.selectedHorizons.filterNot { it == days }
+            _state.update {
+                it.copy(
+                    selectedHorizons = next,
+                    horizonHint = null,
+                    customHorizonError = null,
+                    analysis = if (it.step == Step.RESULT) it.analysis else null,
+                )
+            }
+        } else {
+            if (cur.selectedHorizons.size >= Presets.MAX_SELECTED_HORIZONS) {
+                _state.update {
+                    it.copy(horizonHint = "최대 ${Presets.MAX_SELECTED_HORIZONS}개까지 동시에 비교할 수 있어요. 기존 시점을 해제하고 선택해 주세요.")
+                }
+                return
+            }
+            userChangedHorizons = true
+            val next = (cur.selectedHorizons + days).distinct().sorted()
+            _state.update {
+                it.copy(
+                    selectedHorizons = next,
+                    horizonHint = null,
+                    customHorizonError = null,
+                    analysis = if (it.step == Step.RESULT) it.analysis else null,
+                )
+            }
+        }
+        persistPrefs()
+        if (_state.value.step == Step.RESULT) {
+            recomputeFromHistory()
+        }
+    }
+
+    fun onCustomHorizonChange(text: String) {
+        val digitsOnly = text.filter { it.isDigit() }.take(4)
+        _state.update { it.copy(customHorizonInput = digitsOnly, customHorizonError = null) }
+    }
+
+    /** 사용자 직접 입력 거래일(1~365) 추가. 성공 시 true 반환. */
+    fun addCustomHorizon(): Boolean {
+        val cur = _state.value
+        val parsed = cur.customHorizonInput.trim().toIntOrNull()
+        when {
+            parsed == null -> {
+                _state.update { it.copy(customHorizonError = "거래일 숫자를 입력해 주세요 (예: 15)") }
+                return false
+            }
+            parsed !in Analyzer.MIN_HORIZON_DAYS..Analyzer.MAX_HORIZON_DAYS -> {
+                _state.update {
+                    it.copy(customHorizonError = "${Analyzer.MIN_HORIZON_DAYS} ~ ${Analyzer.MAX_HORIZON_DAYS}거래일 사이로 입력해 주세요")
+                }
+                return false
+            }
+            parsed in cur.selectedHorizons -> {
+                _state.update {
+                    it.copy(customHorizonInput = "", customHorizonError = null, horizonHint = "이미 선택된 시점이에요.")
+                }
+                return true
+            }
+            cur.selectedHorizons.size >= Presets.MAX_SELECTED_HORIZONS -> {
+                _state.update {
+                    it.copy(
+                        customHorizonError = "최대 ${Presets.MAX_SELECTED_HORIZONS}개까지 선택할 수 있어요. 기존 시점을 하나 해제해 주세요.",
+                    )
+                }
+                return false
+            }
+            else -> {
+                userChangedHorizons = true
+                val next = (cur.selectedHorizons + parsed).distinct().sorted()
+                _state.update {
+                    it.copy(
+                        selectedHorizons = next,
+                        customHorizonInput = "",
+                        customHorizonError = null,
+                        horizonHint = null,
+                        analysis = if (it.step == Step.RESULT) it.analysis else null,
+                    )
+                }
+                persistPrefs()
+                if (_state.value.step == Step.RESULT) {
+                    recomputeFromHistory()
+                }
+                return true
+            }
+        }
+    }
+
+    fun clearCustomHorizonInput() {
+        _state.update { it.copy(customHorizonInput = "", customHorizonError = null) }
+    }
+
     fun selectTargetPreset(targetPct: Double) {
         userChangedTarget = true
         _state.update { cur ->
@@ -347,7 +463,6 @@ class MainViewModel(
             }
             return
         }
-        // "-", "." 등 입력 중간 상태는 빨간 오류 대신 입력 대기 상태로 부드럽게 처리
         if (trimmed == "-" || trimmed == "+" || trimmed == "." || trimmed == "-." || trimmed == "+.") {
             _state.update {
                 it.copy(customTargetInput = text, customTargetError = null)
@@ -402,7 +517,7 @@ class MainViewModel(
         val cur = _state.value
         val sym = cur.selectedSymbol ?: return
         if (!cur.canSubmitTarget) return
-        _state.update { it.copy(step = Step.RESULT, errorMessage = null, errorKind = null) }
+        _state.update { it.copy(step = Step.RESULT, errorMessage = null, errorKind = null, horizonHint = null) }
         if (cur.history != null && !cur.loadingHistory) {
             recomputeFromHistory()
         } else if (!cur.loadingHistory) {
@@ -420,11 +535,12 @@ class MainViewModel(
         when (step) {
             Step.SYMBOL -> {
                 dismissCustomTargetError()
-                _state.update { it.copy(step = Step.SYMBOL, enteredResultDirectly = false) }
+                clearCustomHorizonInput()
+                _state.update { it.copy(step = Step.SYMBOL, enteredResultDirectly = false, horizonHint = null) }
             }
             Step.CONFIG -> {
                 if (_state.value.selectedSymbol == null) return
-                _state.update { it.copy(step = Step.CONFIG, enteredResultDirectly = false) }
+                _state.update { it.copy(step = Step.CONFIG, enteredResultDirectly = false, horizonHint = null) }
             }
             Step.RESULT -> calculate()
         }
@@ -435,12 +551,14 @@ class MainViewModel(
         Step.RESULT -> {
             val dest = if (_state.value.enteredResultDirectly) Step.SYMBOL else Step.CONFIG
             if (dest == Step.SYMBOL) dismissCustomTargetError()
-            _state.update { it.copy(step = dest, enteredResultDirectly = false) }
+            clearCustomHorizonInput()
+            _state.update { it.copy(step = dest, enteredResultDirectly = false, horizonHint = null) }
             true
         }
         Step.CONFIG -> {
             dismissCustomTargetError()
-            _state.update { it.copy(step = Step.SYMBOL, enteredResultDirectly = false) }
+            clearCustomHorizonInput()
+            _state.update { it.copy(step = Step.SYMBOL, enteredResultDirectly = false, horizonHint = null) }
             true
         }
         Step.SYMBOL -> false
@@ -515,7 +633,12 @@ class MainViewModel(
         val cur = _state.value
         val hist = overrideHistory ?: cur.history ?: return
         try {
-            val analysis = Analyzer.analyze(hist.candles, cur.months, cur.targetPct)
+            val analysis = Analyzer.analyze(
+                rawCandles = hist.candles,
+                months = cur.months,
+                targetPct = cur.targetPct,
+                horizonDays = cur.selectedHorizons,
+            )
             _state.update { it.copy(analysis = analysis, errorMessage = null, errorKind = null) }
         } catch (e: InsufficientDataException) {
             val kind = if (e.emptyWindow) ErrorKind.EMPTY_WINDOW else ErrorKind.INSUFFICIENT_HISTORY
@@ -540,6 +663,7 @@ class MainViewModel(
                 val snapshot = UserPrefs(
                     months = cur.months,
                     targetPct = cur.targetPct,
+                    horizons = cur.selectedHorizons,
                     favorites = cur.favoriteSymbols,
                 )
                 withContext(ioDispatcher) { store.save(snapshot) }

@@ -53,8 +53,7 @@ class ResultFormattersTest {
         months = months,
         targetPct = 5.0,
         today = sampleState(),
-        week = week,
-        month = month,
+        horizons = listOf(week, month),
     )
 
     @Test fun formatPriceIsLocaleInvariantAndHandlesEdgeValues() {
@@ -114,13 +113,40 @@ class ResultFormattersTest {
         val weekReliableOnly = ResultFormatters.buildTakeawaySentence(
             analysis(stats(5, 20, 0.50, 0.30), stats(21, 2, 1.0, 0.20), months = 1),
         )
-        assertTrue(weekReliableOnly.contains("1주 뒤") && weekReliableOnly.contains("1달 표본 부족"))
+        assertTrue(weekReliableOnly.contains("1주일 뒤") && weekReliableOnly.contains("표본 부족"))
 
         // 6) 양쪽 중립 (±3%p 이내)
         val neutral = ResultFormatters.buildTakeawaySentence(
             analysis(stats(5, 20, 0.31, 0.30), stats(21, 20, 0.41, 0.40)),
         )
         assertTrue(neutral.contains("큰 차이가 없었어요"))
+
+        // 7) 회귀 검증: 모든 보유기간의 baselineN=0(예: 과거 1개월 vs 3달 뒤 보유)이면
+        //    "비슷한 과거 날이 없었어요"가 아니라 분석 기간 부족 문구를 반환해야 함
+        val tooShort = Analysis(
+            asOf = LocalDate.of(2026, 12, 24),
+            windowStart = LocalDate.of(2026, 11, 24),
+            months = 1,
+            targetPct = 5.0,
+            today = sampleState(),
+            horizons = listOf(stats(63, n = 0, hitProb = 0.0, baselineProb = 0.0, baselineN = 0)),
+        )
+        val tooShortMsg = ResultFormatters.buildTakeawaySentence(tooShort)
+        assertTrue("Expected short-window message, got: $tooShortMsg", tooShortMsg.contains("짧아 결과를 확인할 수 없어요"))
+        assertFalse(tooShortMsg.contains("비슷한 과거 날이 없었어요"))
+
+        // 8) 회귀 검증: 단일 기간 음수 차이 문장에 "-25.0%p 낮았어요" 같은 이중 부정 금지
+        val singleDown = Analysis(
+            asOf = LocalDate.of(2026, 12, 24),
+            windowStart = LocalDate.of(2025, 12, 24),
+            months = 12,
+            targetPct = 5.0,
+            today = sampleState(),
+            horizons = listOf(stats(63, n = 20, hitProb = 0.20, baselineProb = 0.45)),
+        )
+        val singleDownMsg = ResultFormatters.buildTakeawaySentence(singleDown)
+        assertTrue("Expected 25.0%p 낮았어요, got: $singleDownMsg", singleDownMsg.contains("25.0%p 낮았어요"))
+        assertFalse("Must not contain double-negative -25.0%p 낮았어요: $singleDownMsg", singleDownMsg.contains("-25.0%p 낮았어요"))
     }
 
     @Test fun shareTextIncludesWarningsAndAvoidsDuplicateSymbolName() {
@@ -136,12 +162,20 @@ class ResultFormattersTest {
         assertTrue(share.contains("투자 권유가 아닙니다"))
     }
 
-    @Test fun shortMonthsAndUnifiedTargetFormatting() {
+    @Test fun shortMonthsHorizonsAndUnifiedTargetFormatting() {
         assertEquals("1개월", ResultFormatters.formatMonthsShort(1))
         assertEquals("6개월", ResultFormatters.formatMonthsShort(6))
         assertEquals("1년", ResultFormatters.formatMonthsShort(12))
         assertEquals("5년", ResultFormatters.formatMonthsShort(60))
         assertEquals("10년", ResultFormatters.formatMonthsShort(120))
+
+        assertEquals("3일", ResultFormatters.formatHorizonShort(3))
+        assertEquals("1주일", ResultFormatters.formatHorizonShort(5))
+        assertEquals("3달", ResultFormatters.formatHorizonShort(63))
+        assertEquals("1년", ResultFormatters.formatHorizonShort(252))
+        assertEquals("15거래일", ResultFormatters.formatHorizonShort(15))
+        assertEquals("15거래일 뒤", ResultFormatters.formatHorizonTitle(15))
+        assertEquals("3달 뒤 (63거래일)", ResultFormatters.formatHorizonTitle(63))
 
         assertEquals("+5%", ResultFormatters.formatTargetPct(5.0))
         assertEquals("+7.5%", ResultFormatters.formatTargetPct(7.5))
@@ -149,5 +183,6 @@ class ResultFormattersTest {
         assertEquals("0%", ResultFormatters.formatTargetPct(0.0))
         assertEquals("0%", ResultFormatters.formatTargetPct(-0.0))
         assertEquals("-5%", ResultFormatters.formatTargetPct(-5.0))
+        assertEquals("+0.0%p", ResultFormatters.formatEdgePp(-0.02))
     }
 }

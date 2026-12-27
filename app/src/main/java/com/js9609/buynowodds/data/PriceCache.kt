@@ -146,10 +146,11 @@ class RecentSymbolsStore(private val file: File, private val maxItems: Int = 8) 
 data class UserPrefs(
     val months: Int = 12,
     val targetPct: Double = 5.0,
+    val horizons: List<Int> = com.js9609.buynowodds.domain.Analyzer.DEFAULT_HORIZONS,
     val favorites: List<SymbolItem> = emptyList(),
 )
 
-/** 사용자의 마지막 분석 설정(기간·목표%)과 즐겨찾기 종목을 로컬 파일에 원자적으로 저장한다. */
+/** 사용자의 마지막 분석 설정(기간·목표%·보유시점)과 즐겨찾기 종목을 로컬 파일에 원자적으로 저장한다. */
 class UserPrefsStore(private val file: File, private val maxFavorites: Int = 12) {
     private val lock = Any()
 
@@ -159,6 +160,7 @@ class UserPrefsStore(private val file: File, private val maxFavorites: Int = 12)
             val lines = file.readLines(Charsets.UTF_8)
             var months = 12
             var targetPct = 5.0
+            var horizons = com.js9609.buynowodds.domain.Analyzer.DEFAULT_HORIZONS
             val favs = ArrayList<SymbolItem>()
             val seen = HashSet<String>()
             for (line in lines) {
@@ -166,6 +168,16 @@ class UserPrefsStore(private val file: File, private val maxFavorites: Int = 12)
                 when (p.firstOrNull()) {
                     "M" -> p.getOrNull(1)?.toIntOrNull()?.takeIf { it > 0 }?.let { months = it }
                     "T" -> p.getOrNull(1)?.toDoubleOrNull()?.takeIf { it.isFinite() }?.let { targetPct = it }
+                    "H" -> {
+                        val parsed = p.getOrNull(1).orEmpty()
+                            .split(",")
+                            .mapNotNull { it.trim().toIntOrNull() }
+                            .filter { it in com.js9609.buynowodds.domain.Analyzer.MIN_HORIZON_DAYS..com.js9609.buynowodds.domain.Analyzer.MAX_HORIZON_DAYS }
+                            .distinct()
+                            .sorted()
+                            .take(4)
+                        if (parsed.isNotEmpty()) horizons = parsed
+                    }
                     "F" -> if (p.size >= 4 && favs.size < maxFavorites) {
                         val sym = p[1].trim()
                         if (sym.isEmpty() || !seen.add(sym.uppercase(Locale.ROOT))) continue
@@ -176,7 +188,7 @@ class UserPrefsStore(private val file: File, private val maxFavorites: Int = 12)
                     }
                 }
             }
-            UserPrefs(months = months, targetPct = targetPct, favorites = favs)
+            UserPrefs(months = months, targetPct = targetPct, horizons = horizons, favorites = favs)
         }.getOrDefault(UserPrefs())
     }
 
@@ -186,9 +198,16 @@ class UserPrefsStore(private val file: File, private val maxFavorites: Int = 12)
             if (parent != null && !parent.exists()) parent.mkdirs()
             val tmp = File.createTempFile("prefs_", ".tmp", parent ?: File("."))
             try {
+                val cleanHorizons = prefs.horizons
+                    .filter { it in com.js9609.buynowodds.domain.Analyzer.MIN_HORIZON_DAYS..com.js9609.buynowodds.domain.Analyzer.MAX_HORIZON_DAYS }
+                    .distinct()
+                    .sorted()
+                    .take(4)
+                    .ifEmpty { com.js9609.buynowodds.domain.Analyzer.DEFAULT_HORIZONS }
                 val content = buildString {
                     append("M\t").append(prefs.months).append('\n')
                     append("T\t").append(prefs.targetPct).append('\n')
+                    append("H\t").append(cleanHorizons.joinToString(",")).append('\n')
                     for (item in prefs.favorites.take(maxFavorites)) {
                         append("F\t")
                             .append(sanitize(item.symbol)).append('\t')

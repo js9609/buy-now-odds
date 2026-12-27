@@ -76,9 +76,16 @@ data class Analysis(
     val months: Int,
     val targetPct: Double,
     val today: MarketState,
-    val week: HorizonStats,
-    val month: HorizonStats,
-)
+    val horizons: List<HorizonStats>, // 거래일 오름차순 정렬, 최소 1개
+) {
+    init {
+        require(horizons.isNotEmpty()) { "horizons must not be empty" }
+    }
+
+    fun statsFor(days: Int): HorizonStats? = horizons.firstOrNull { it.horizonDays == days }
+    val week: HorizonStats get() = statsFor(Analyzer.WEEK) ?: horizons.first()
+    val month: HorizonStats get() = statsFor(Analyzer.MONTH) ?: horizons.last()
+}
 
 class InsufficientDataException(
     message: String,

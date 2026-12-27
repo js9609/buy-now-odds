@@ -5,6 +5,7 @@ import com.js9609.buynowodds.data.Market
 import com.js9609.buynowodds.data.SymbolCatalog
 import com.js9609.buynowodds.data.SymbolItem
 import com.js9609.buynowodds.domain.Analysis
+import com.js9609.buynowodds.domain.Analyzer
 
 enum class Step(val index: Int, val label: String) {
     SYMBOL(1, "종목"),
@@ -21,6 +22,9 @@ enum class ErrorKind {
 object Presets {
     val months = listOf(1, 3, 6, 12, 60, 120)
     val targets = listOf(1.0, 3.0, 5.0, 10.0, 20.0)
+    // 확인할 시점(보유 기간, 거래일 기준): 3일, 1주일, 2주일, 1달, 3달, 6달, 1년
+    val horizons = listOf(3, 5, 10, 21, 63, 126, 252)
+    const val MAX_SELECTED_HORIZONS = 4
     const val MIN_TARGET_PCT = -50.0
     const val MAX_TARGET_PCT = 500.0
 
@@ -41,6 +45,10 @@ data class UiState(
     // Step 2
     val selectedSymbol: SymbolItem? = null,
     val months: Int = 12,
+    val selectedHorizons: List<Int> = Analyzer.DEFAULT_HORIZONS,
+    val customHorizonInput: String = "",
+    val customHorizonError: String? = null,
+    val horizonHint: String? = null,
     val targetPct: Double = 5.0,
     val lastPresetTargetPct: Double = 5.0,
     val customTargetInput: String = "",
