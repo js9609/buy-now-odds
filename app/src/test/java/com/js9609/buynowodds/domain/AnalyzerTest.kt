@@ -406,4 +406,62 @@ class AnalyzerTest {
         val tooSparse = DoubleArray(25) { if (it in 5..12) Double.NaN else 1000.0 }
         assertTrue(Indicators.volumeRatio(tooSparse).ratio.last().isNaN())
     }
+
+    @Test fun ichimokuMatchesPythonReferenceAndCloudBreakoutState() {
+        // tools/reference.py _demo_vector() 와 완전 동일한 결정론적 OHLCV 시계열
+        val start = LocalDate.of(2022, 1, 1)
+        var price = 100.0
+        val vec = List(500) { i ->
+            val step = kotlin.math.sin(i * 0.13) * 1.8 + kotlin.math.cos(i * 0.047) * 1.1 + 0.06
+            price = maxOf(10.0, price + step)
+            val c = kotlin.math.round(price * 10000.0) / 10000.0
+            val v = kotlin.math.round(1_000_000.0 * (1.0 + 0.65 * kotlin.math.sin(i * 0.27) + 0.35 * kotlin.math.cos(i * 0.11)) * 100.0) / 100.0
+            val h = kotlin.math.round((c + 1.2 + kotlin.math.abs(kotlin.math.sin(i * 0.19))) * 10000.0) / 10000.0
+            val l = kotlin.math.round(maxOf(1.0, c - 1.1 - kotlin.math.abs(kotlin.math.cos(i * 0.17))) * 10000.0) / 10000.0
+            Candle(start.plusDays(i.toLong()), c, v, h, l)
+        }
+        val res = Analyzer.analyze(
+            rawCandles = vec,
+            months = 12,
+            targetPct = 3.0,
+            horizonDays = listOf(5, 21),
+            indicators = setOf(IndicatorType.ICHIMOKU),
+        )
+        val ichi = res.today.ichimoku!!
+        assertEquals(122.35395, ichi.tenkan, 1e-4)
+        assertEquals(121.6387, ichi.kijun, 1e-4)
+        assertEquals(146.927775, ichi.spanA, 1e-4)
+        assertEquals(150.2243, ichi.spanB, 1e-4)
+        assertEquals(0, ichi.bucket)
+        assertFalse(ichi.bullishCloud)
+        assertEquals(MatchMode.EXACT, res.week.mode)
+        assertEquals(156, res.week.n)
+        assertEquals(47, res.week.hits)
+        assertEquals(3, res.week.clusters)
+        assertEquals(140, res.month.n)
+        assertEquals(69, res.month.hits)
+
+        // 합성 구름 상단 돌파 + 삼역호전 검증: 횡보 후 15일 전 소폭 눌림(90원)을 거쳐 마지막 날 130원으로 돌파
+        val breakout = List(110) { i ->
+            val c = when {
+                i == 109 -> 130.0
+                i in 85..95 -> 90.0
+                else -> 100.0
+            }
+            Candle(start.plusDays(i.toLong()), c, 1_000_000.0, c + 1.0, c - 1.0)
+        }
+        val brAnalysis = Analyzer.analyze(
+            rawCandles = breakout,
+            months = 3,
+            targetPct = 1.0,
+            horizonDays = listOf(5),
+            indicators = setOf(IndicatorType.ICHIMOKU),
+        )
+        val brIchi = brAnalysis.today.ichimoku!!
+        assertEquals(2, brIchi.bucket) // 최근 5일 내 구름 상단 돌파
+        assertEquals("구름 돌파", brIchi.label)
+        assertTrue(brIchi.tenkanAboveKijun)
+        assertTrue(brIchi.chikouBullish)
+        assertTrue(brIchi.tripleBullish)
+    }
 }

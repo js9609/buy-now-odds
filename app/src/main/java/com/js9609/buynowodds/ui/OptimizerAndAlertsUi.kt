@@ -56,6 +56,7 @@ import com.js9609.buynowodds.alerts.AlertNotifier
 import com.js9609.buynowodds.data.AlertRule
 import com.js9609.buynowodds.data.SymbolItem
 import com.js9609.buynowodds.domain.OptimizationReport
+import com.js9609.buynowodds.domain.PresetSignalResult
 import com.js9609.buynowodds.domain.SplitPerformance
 import com.js9609.buynowodds.domain.StrategyCandidate
 import com.js9609.buynowodds.domain.ValidationVerdict
@@ -86,7 +87,7 @@ internal fun ResultTabSwitch(
                 Box(
                     modifier = Modifier
                         .weight(1f)
-                        .heightIn(min = 38.dp)
+                        .heightIn(min = 44.dp)
                         .clip(RoundedCornerShape(8.dp))
                         .background(
                             if (active) MaterialTheme.colorScheme.primary
@@ -136,10 +137,10 @@ internal fun OptimizerTabContent(
     }
 
     val nextMonths = Presets.nextWiderMonths(state.months)
-
     val optimizerHorizons = remember(state.selectedHorizons) {
         (Presets.horizons + state.selectedHorizons).distinct().sorted()
     }
+    var showIchimokuPresets by remember(symbol.symbol) { mutableStateOf(false) }
 
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
         // 탐색 대상 보유기간 선택(단일 선택으로 집중 탐색)
@@ -168,6 +169,30 @@ internal fun OptimizerTabContent(
             }
         }
 
+        if (!hasNotifPermission && state.enabledAlertCount > 0) {
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(10.dp),
+                color = oddsColors.warningContainer,
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "알림 권한이 꺼져 있어요. 상단 🔔 알림에서 권한을 켜야 푸시를 받을 수 있어요.",
+                        modifier = Modifier.weight(1f),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = oddsColors.warning,
+                    )
+                    TextButton(onClick = vm::openAlertsSheet) {
+                        Text("알림 설정", fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+        }
+
         when {
             state.optimizing -> {
                 Card(modifier = Modifier.fillMaxWidth()) {
@@ -178,7 +203,7 @@ internal fun OptimizerTabContent(
                     ) {
                         CircularProgressIndicator()
                         Text(
-                            text = "RSI·MACD·볼린저·거래량·이평선 변수를 바꿔가며 최적 조건을 찾는 중...",
+                            text = "RSI·MACD·볼린저·거래량·이평선·일목균형표 변수를 탐색하는 중...",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -192,7 +217,7 @@ internal fun OptimizerTabContent(
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         Text(
-                            text = "과거 백데이터에서 최소 20회 이상 검출된 고승률 지표 조합을 찾아드려요.",
+                            text = "과거 백데이터에서 최소 20회 이상 검출된 고승률 지표 조합과 일목균형표 기법을 찾아드려요.",
                             style = MaterialTheme.typography.bodyMedium,
                         )
                         Button(onClick = { vm.runOptimization() }) {
@@ -238,6 +263,23 @@ internal fun OptimizerTabContent(
                     }
                 }
 
+                // 1탭 일목균형표 4대 기법 즉시 검증 & 알림 등록 카드
+                if (report.ichimokuPresets.isNotEmpty()) {
+                    IchimokuPresetsCard(
+                        symbol = symbol,
+                        report = report,
+                        state = state,
+                        expanded = showIchimokuPresets,
+                        onToggleExpand = { showIchimokuPresets = !showIchimokuPresets },
+                        onTogglePresetAlert = { preset ->
+                            val added = vm.toggleAlertRuleForPreset(preset)
+                            if (added && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !hasNotifPermission) {
+                                permissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                            }
+                        },
+                    )
+                }
+
                 if (report.candidates.isEmpty()) {
                     Card(modifier = Modifier.fillMaxWidth()) {
                         Column(
@@ -257,6 +299,19 @@ internal fun OptimizerTabContent(
                         }
                     }
                 } else {
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(10.dp),
+                        color = oddsColors.warningContainer,
+                    ) {
+                        Text(
+                            text = "※ 다양한 변수를 역탐색한 과거 통계이므로 과최적화 위험이 있어요. 앞 70% 탐색뿐 아니라 보지 않은 최근 30% 실전 검증 승률과 독립 시기 수를 꼭 함께 확인하세요.",
+                            modifier = Modifier.padding(10.dp),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = oddsColors.warning,
+                        )
+                    }
+
                     report.candidates.forEachIndexed { idx, cand ->
                         val alertId = AlertRule.stableId(symbol.symbol, report.horizonDays, report.targetPct, cand.rule)
                         val registered = state.isAlertRegistered(alertId)
@@ -272,20 +327,190 @@ internal fun OptimizerTabContent(
                             },
                         )
                     }
+                }
+            }
+        }
+    }
+}
 
-                    Surface(
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(10.dp),
-                        color = oddsColors.warningContainer,
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun IchimokuPresetsCard(
+    symbol: SymbolItem,
+    report: OptimizationReport,
+    state: UiState,
+    expanded: Boolean,
+    onToggleExpand: () -> Unit,
+    onTogglePresetAlert: (PresetSignalResult) -> Unit,
+) {
+    val oddsColors = LocalOddsColors.current
+    val matchedCount = report.ichimokuPresets.count { it.todayMatched }
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)),
+        elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
+    ) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable(onClick = onToggleExpand)
+                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text(
-                            text = "※ 다양한 파라미터를 역탐색한 결과이므로 과최적화 가능성이 있습니다. 앞 70% 탐색 승률뿐 아니라 보지 않은 최근 30% 실전 검증 승률과 독립 시기 수를 꼭 함께 확인하세요.",
-                            modifier = Modifier.padding(12.dp),
-                            style = MaterialTheme.typography.labelSmall,
-                            color = oddsColors.warning,
+                            text = "☁️ 일목균형표 4대 기법 바로 보기",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold,
+                        )
+                        if (matchedCount > 0) {
+                            Surface(shape = RoundedCornerShape(6.dp), color = oddsColors.positiveContainer) {
+                                Text(
+                                    text = "오늘 ${matchedCount}개 충족",
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = oddsColors.positive,
+                                )
+                            }
+                        }
+                    }
+                    Text(
+                        text = if (expanded) {
+                            "구름 돌파·골든크로스·삼역호전·양운 추세 과거 통계 및 원탭 알림"
+                        } else {
+                            "구름 상단 돌파 등 4가지 기법의 과거 승률 확인 · 알림 등록"
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Text(
+                    text = if (expanded) "접기 ▴" else "펼치기 ▾",
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+            }
+
+            if (expanded) {
+                HorizontalDivider()
+                Column(
+                    modifier = Modifier.padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    report.ichimokuPresets.forEachIndexed { idx, preset ->
+                        if (idx > 0) HorizontalDivider()
+                        val alertId = AlertRule.stableId(symbol.symbol, report.horizonDays, report.targetPct, preset.rule)
+                        val registered = state.isAlertRegistered(alertId)
+                        IchimokuPresetRow(
+                            preset = preset,
+                            registered = registered,
+                            onToggleAlert = { onTogglePresetAlert(preset) },
                         )
                     }
                 }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun IchimokuPresetRow(
+    preset: PresetSignalResult,
+    registered: Boolean,
+    onToggleAlert: () -> Unit,
+) {
+    val oddsColors = LocalOddsColors.current
+    val perf = preset.performance
+    val edgePp = perf.edge?.times(100.0)
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Text(
+                text = preset.title,
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = FontWeight.Bold,
+            )
+            Surface(
+                shape = RoundedCornerShape(6.dp),
+                color = if (preset.todayMatched) oddsColors.positiveContainer
+                else MaterialTheme.colorScheme.surfaceVariant,
+            ) {
+                Text(
+                    text = if (preset.todayMatched) "오늘 충족!" else "대기 중",
+                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = if (preset.todayMatched) oddsColors.positive
+                    else MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            if (preset.lowSample) {
+                Surface(shape = RoundedCornerShape(6.dp), color = oddsColors.warningContainer) {
+                    Text(
+                        text = "표본 적음 (${perf.n}회)",
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = oddsColors.warning,
+                    )
+                }
+            }
+        }
+        Text(
+            text = preset.description,
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        if (perf.n == 0) {
+            Text(
+                text = "선택한 기간에 해당 신호가 없었어요 (기간을 5년~10년으로 넓혀 보세요).",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        } else {
+            val edgeText = edgePp?.let { " · 평소 대비 ${formatEdgePp(it)}" }.orEmpty()
+            Text(
+                text = "달성률 ${formatPct1(perf.hitProb * 100)} (${perf.hits}/${perf.n}회, 시기 ${perf.clusters}번)$edgeText · 평균 ${ResultFormatters.formatSignedPct(perf.meanReturn * 100)}",
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.SemiBold,
+                color = when {
+                    edgePp != null && edgePp >= 3.0 -> oddsColors.positive
+                    edgePp != null && edgePp <= -3.0 -> oddsColors.negative
+                    else -> MaterialTheme.colorScheme.onSurface
+                },
+            )
+        }
+        Text(
+            text = "오늘: ${preset.todayDetail}",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.primary,
+        )
+        if (registered) {
+            OutlinedButton(
+                onClick = onToggleAlert,
+                modifier = Modifier.fillMaxWidth().heightIn(min = 40.dp),
+            ) {
+                Text("✓ 알림 등록됨 (탭하여 해제)", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+            }
+        } else {
+            OutlinedButton(
+                onClick = onToggleAlert,
+                modifier = Modifier.fillMaxWidth().heightIn(min = 40.dp),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary),
+            ) {
+                Text("🔔 ${preset.title} 오면 알림 받기", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
             }
         }
     }
@@ -304,6 +529,7 @@ private fun StrategyCandidateCard(
         ValidationVerdict.PASS -> oddsColors.positiveContainer to oddsColors.positive
         ValidationVerdict.HOLD -> oddsColors.neutralContainer to oddsColors.neutral
         ValidationVerdict.WEAK -> oddsColors.warningContainer to oddsColors.warning
+        ValidationVerdict.INSUFFICIENT -> oddsColors.warningContainer to oddsColors.warning
     }
 
     Card(
@@ -366,13 +592,13 @@ private fun StrategyCandidateCard(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                SplitStatBox("전체 달성률", candidate.total, Modifier.weight(1f))
-                SplitStatBox("앞 70% 탐색", candidate.train, Modifier.weight(1f))
-                SplitStatBox("최근 30% 검증", candidate.test, Modifier.weight(1f))
+                SplitStatBox("전체", candidate.total, Modifier.weight(1f))
+                SplitStatBox("앞 70%", candidate.train, Modifier.weight(1f))
+                SplitStatBox("최근 30%", candidate.test, Modifier.weight(1f))
             }
 
             Text(
-                text = "전체 ${candidate.total.hits}/${candidate.total.n}일 (독립 시기 ${candidate.total.clusters}번) · 보수적 하한 ${formatPct0(candidate.total.ciLow * 100)} · 평균 ${ResultFormatters.formatSignedPct(candidate.total.meanReturn * 100)}",
+                text = "전체 ${candidate.total.hits}/${candidate.total.n}일 (독립 시기 ${candidate.total.clusters}번 · 검증 시기 ${candidate.test.clusters}번) · 95% 신뢰 하한 ${formatPct0(candidate.total.ciLow * 100)} · 평균 ${ResultFormatters.formatSignedPct(candidate.total.meanReturn * 100)}",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -389,14 +615,21 @@ private fun StrategyCandidateCard(
             if (registered) {
                 OutlinedButton(
                     onClick = onToggleAlert,
-                    modifier = Modifier.fillMaxWidth().heightIn(min = 42.dp),
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp),
                 ) {
                     Text("✓ 알림 등록됨 (탭하여 해제)", fontWeight = FontWeight.SemiBold)
+                }
+            } else if (candidate.verdict == ValidationVerdict.WEAK) {
+                OutlinedButton(
+                    onClick = onToggleAlert,
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp),
+                ) {
+                    Text("🔔 이 조건 오면 알림 받기 (주의)", fontWeight = FontWeight.SemiBold)
                 }
             } else {
                 Button(
                     onClick = onToggleAlert,
-                    modifier = Modifier.fillMaxWidth().heightIn(min = 42.dp),
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp),
                 ) {
                     Text("🔔 이 조건 오면 알림 받기", fontWeight = FontWeight.SemiBold)
                 }
@@ -434,12 +667,14 @@ private fun SplitStatBox(
                 maxLines = 1,
             )
             Text(
-                text = if (perf.n == 0) {
-                    "0일"
-                } else {
-                    val edgeStr = perf.edge?.let { formatEdgePp(it * 100) }.orEmpty()
-                    "${perf.n}일 $edgeStr".trim()
-                },
+                text = "${perf.n}일",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+            )
+            val edgeStr = if (perf.n == 0) "-" else perf.edge?.let { "평소 ${formatEdgePp(it * 100)}" } ?: "-"
+            Text(
+                text = edgeStr,
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 1,

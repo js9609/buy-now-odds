@@ -575,5 +575,14 @@ class MainViewModelTest {
         advanceUntilIdle()
         assertTrue(vm.state.value.alertRules.isEmpty())
         assertFalse(scheduleHistory.last())
+
+        // 일목균형표 4대 기법 프리셋 1탭 알림 등록 → 스케줄 재활성화(true)
+        assertEquals(4, report.ichimokuPresets.size)
+        val breakoutPreset = report.ichimokuPresets.first()
+        assertTrue(vm.toggleAlertRuleForPreset(breakoutPreset))
+        advanceUntilIdle()
+        assertEquals(1, vm.state.value.alertRules.size)
+        assertTrue(scheduleHistory.last())
+        assertEquals(breakoutPreset.rule, alertStore.load().first().rule)
     }
 }

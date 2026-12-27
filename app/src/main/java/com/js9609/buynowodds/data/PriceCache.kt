@@ -12,6 +12,7 @@ data class CachedHistory(
     val fetchedAtMillis: Long,
     val source: String,
     val hasVolumeSchema: Boolean = true,
+    val hasOhlcSchema: Boolean = true,
 )
 
 interface PriceCache {
@@ -20,7 +21,7 @@ interface PriceCache {
 }
 
 /**
- * 종목별 일봉(종가+거래량)을 CSV 파일로 캐싱한다.
+ * 종목별 일봉(종가+거래량+고가+저가)을 CSV 파일로 캐싱한다.
  * 동기화 락 + File.createTempFile + 단조 타임스탬프 검사로 동시 읽기/쓰기 및 역전 덮어쓰기를 방지한다.
  */
 class FilePriceCache(private val dir: File) : PriceCache {
@@ -51,7 +52,9 @@ class FilePriceCache(private val dir: File) : PriceCache {
             if (meta.size < 2) return null
             val source = meta[0]
             val fetchedAt = meta[1].toLong()
-            val hasVolumeSchema = meta.getOrNull(2) == CACHE_SCHEMA_V2
+            val schema = meta.getOrNull(2)
+            val hasOhlcSchema = schema == CACHE_SCHEMA_V3
+            val hasVolumeSchema = hasOhlcSchema || schema == CACHE_SCHEMA_V2
             val candles = ArrayList<Candle>(lines.size - 1)
             for (i in 1 until lines.size) {
                 val parts = lines[i].split(",")
@@ -60,15 +63,21 @@ class FilePriceCache(private val dir: File) : PriceCache {
                 val close = parts[1].toDouble()
                 val volume = parts.getOrNull(2)?.takeIf { it.isNotEmpty() }?.toDoubleOrNull()
                     ?.takeIf { it.isFinite() && it > 0.0 }
-                if (close.isFinite() && close > 0.0) candles.add(Candle(date, close, volume))
+                val high = parts.getOrNull(3)?.takeIf { it.isNotEmpty() }?.toDoubleOrNull()
+                    ?.takeIf { it.isFinite() && it > 0.0 }
+                val low = parts.getOrNull(4)?.takeIf { it.isNotEmpty() }?.toDoubleOrNull()
+                    ?.takeIf { it.isFinite() && it > 0.0 }
+                if (close.isFinite() && close > 0.0) {
+                    candles.add(Candle(date, close, volume, high, low))
+                }
             }
-            if (candles.isEmpty()) null else CachedHistory(candles, fetchedAt, source, hasVolumeSchema)
+            if (candles.isEmpty()) null else CachedHistory(candles, fetchedAt, source, hasVolumeSchema, hasOhlcSchema)
         }.getOrNull()
     }
 
     override fun write(symbol: String, history: CachedHistory) = synchronized(lock) {
         val existing = readUnlocked(symbol)
-        if (existing != null && existing.hasVolumeSchema && existing.fetchedAtMillis > history.fetchedAtMillis) {
+        if (existing != null && existing.hasOhlcSchema && existing.fetchedAtMillis > history.fetchedAtMillis) {
             return@synchronized
         }
         if (!dir.exists()) dir.mkdirs()
@@ -79,11 +88,19 @@ class FilePriceCache(private val dir: File) : PriceCache {
                 val cleanSource = history.source.replace('|', ' ').replace('\n', ' ')
                 w.append('#').append(cleanSource).append('|')
                     .append(history.fetchedAtMillis.toString()).append('|')
-                    .append(CACHE_SCHEMA_V2).append('\n')
+                    .append(CACHE_SCHEMA_V3).append('\n')
                 for (c in history.candles) {
                     w.append(c.date.toString()).append(',').append(c.close.toString()).append(',')
                     if (c.volume != null && c.volume.isFinite() && c.volume > 0.0) {
                         w.append(c.volume.toString())
+                    }
+                    w.append(',')
+                    if (c.high != null && c.high.isFinite() && c.high > 0.0) {
+                        w.append(c.high.toString())
+                    }
+                    w.append(',')
+                    if (c.low != null && c.low.isFinite() && c.low > 0.0) {
+                        w.append(c.low.toString())
                     }
                     w.append('\n')
                 }
@@ -97,6 +114,7 @@ class FilePriceCache(private val dir: File) : PriceCache {
 
     companion object {
         private const val CACHE_SCHEMA_V2 = "v2"
+        private const val CACHE_SCHEMA_V3 = "v3"
     }
 }
 

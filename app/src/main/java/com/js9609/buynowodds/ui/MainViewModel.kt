@@ -767,11 +767,33 @@ class MainViewModel(
     }
 
     /** 탐색된 최적 조건을 감시 알림 목록에 등록하거나 해제한다. 등록 시 true 반환. */
-    fun toggleAlertRule(candidate: StrategyCandidate): Boolean {
+    fun toggleAlertRule(candidate: StrategyCandidate): Boolean =
+        toggleAlertRuleInternal(
+            rule = candidate.rule,
+            expectedHitProb = candidate.total.hitProb,
+            todayMatched = candidate.todayMatched,
+            todayDetails = candidate.todayDetails.joinToString(" · "),
+        )
+
+    /** 일목균형표 대표 기법 등 사전 검증 규칙을 감시 알림에 등록하거나 해제한다. 등록 시 true 반환. */
+    fun toggleAlertRuleForPreset(preset: com.js9609.buynowodds.domain.PresetSignalResult): Boolean =
+        toggleAlertRuleInternal(
+            rule = preset.rule,
+            expectedHitProb = preset.performance.hitProb,
+            todayMatched = preset.todayMatched,
+            todayDetails = preset.todayDetail,
+        )
+
+    private fun toggleAlertRuleInternal(
+        rule: com.js9609.buynowodds.domain.StrategyRule,
+        expectedHitProb: Double,
+        todayMatched: Boolean,
+        todayDetails: String,
+    ): Boolean {
         val cur = _state.value
         val sym = cur.selectedSymbol ?: return false
         val rep = cur.optimizationReport ?: return false
-        val id = AlertRule.stableId(sym.symbol, rep.horizonDays, rep.targetPct, candidate.rule)
+        val id = AlertRule.stableId(sym.symbol, rep.horizonDays, rep.targetPct, rule)
         val exists = cur.isAlertRegistered(id)
         userChangedAlerts = true
 
@@ -782,14 +804,14 @@ class MainViewModel(
             val newRule = AlertRule(
                 id = id,
                 symbol = sym,
-                rule = candidate.rule,
+                rule = rule,
                 horizonDays = rep.horizonDays,
                 targetPct = rep.targetPct,
-                expectedHitProb = candidate.total.hitProb,
+                expectedHitProb = expectedHitProb,
                 enabled = true,
                 lastCheckedDate = rep.asOf,
-                lastMatched = candidate.todayMatched,
-                lastDetails = candidate.todayDetails.joinToString(" · "),
+                lastMatched = todayMatched,
+                lastDetails = todayDetails,
                 createdAtMillis = nowMillis(),
             )
             (listOf(newRule) + cur.alertRules.filterNot { it.id == id }).take(20)

@@ -229,6 +229,126 @@ object Indicators {
         }
     }
 
+    data class IchimokuSeries(
+        val tenkan: DoubleArray,
+        val kijun: DoubleArray,
+        val spanA: DoubleArray,
+        val spanB: DoubleArray,
+        val cloudTop: DoubleArray,
+        val cloudBottom: DoubleArray,
+        val futureSpanA: DoubleArray,
+        val futureSpanB: DoubleArray,
+    )
+
+    /**
+     * 일목균형표(9, 26, 52, 선행 26).
+     * - 전환선(9): 최근 9일 (최고가+최저가)/2
+     * - 기준선(26): 최근 26일 (최고가+최저가)/2
+     * - 선행스팬1/2(현재 차트 기준): 26거래일 전에 계산된 (전환+기준)/2 및 52일 중간값 (미래 누수 0)
+     * - 고가/저가가 결측이면 종가를 사용한다.
+     */
+    fun ichimoku(
+        highs: DoubleArray,
+        lows: DoubleArray,
+        closes: DoubleArray,
+        tenkanPeriod: Int = 9,
+        kijunPeriod: Int = 26,
+        senkouBPeriod: Int = 52,
+        displacement: Int = 26,
+    ): IchimokuSeries {
+        require(highs.size == closes.size && lows.size == closes.size) { "OHLC array size mismatch" }
+        require(tenkanPeriod > 0 && kijunPeriod > 0 && senkouBPeriod > 0 && displacement > 0) {
+            "Invalid Ichimoku periods"
+        }
+        val n = closes.size
+        val effHigh = DoubleArray(n) { i ->
+            val h = highs[i]
+            val c = closes[i]
+            if (h.isFinite() && h > 0.0) maxOf(h, c) else c
+        }
+        val effLow = DoubleArray(n) { i ->
+            val l = lows[i]
+            val c = closes[i]
+            if (l.isFinite() && l > 0.0) minOf(l, c) else c
+        }
+
+        fun midpoint(period: Int): DoubleArray {
+            val out = DoubleArray(n) { Double.NaN }
+            if (n < period) return out
+            for (i in period - 1 until n) {
+                var hi = effHigh[i]
+                var lo = effLow[i]
+                for (j in i - period + 1 until i) {
+                    if (effHigh[j] > hi) hi = effHigh[j]
+                    if (effLow[j] < lo) lo = effLow[j]
+                }
+                out[i] = (hi + lo) / 2.0
+            }
+            return out
+        }
+
+        val tenkan = midpoint(tenkanPeriod)
+        val kijun = midpoint(kijunPeriod)
+        val futureSpanA = DoubleArray(n) { i ->
+            if (!tenkan[i].isNaN() && !kijun[i].isNaN()) (tenkan[i] + kijun[i]) / 2.0 else Double.NaN
+        }
+        val futureSpanB = midpoint(senkouBPeriod)
+
+        val spanA = DoubleArray(n) { Double.NaN }
+        val spanB = DoubleArray(n) { Double.NaN }
+        val cloudTop = DoubleArray(n) { Double.NaN }
+        val cloudBottom = DoubleArray(n) { Double.NaN }
+
+        for (i in displacement until n) {
+            val a = futureSpanA[i - displacement]
+            val b = futureSpanB[i - displacement]
+            spanA[i] = a
+            spanB[i] = b
+            if (!a.isNaN() && !b.isNaN()) {
+                cloudTop[i] = maxOf(a, b)
+                cloudBottom[i] = minOf(a, b)
+            }
+        }
+
+        return IchimokuSeries(
+            tenkan = tenkan,
+            kijun = kijun,
+            spanA = spanA,
+            spanB = spanB,
+            cloudTop = cloudTop,
+            cloudBottom = cloudBottom,
+            futureSpanA = futureSpanA,
+            futureSpanB = futureSpanB,
+        )
+    }
+
+    /**
+     * 일목균형표 구름대 4분류 (LOOSE: 구름 위[2,3] vs 구름 안·아래[0,1] 이 EXACT를 항상 포함).
+     * 0=구름 아래, 1=구름 안, 2=구름 돌파(최근 5거래일 내 상향 돌파), 3=구름 위(상승 유지).
+     */
+    fun ichimokuBucket(closes: DoubleArray, series: IchimokuSeries, index: Int, breakoutLookback: Int = 5): Int {
+        val top = series.cloudTop[index]
+        val bot = series.cloudBottom[index]
+        require(!top.isNaN() && !bot.isNaN()) { "Ichimoku cloud must not be NaN at $index" }
+        val c = closes[index]
+        return when {
+            c < bot -> 0
+            c <= top -> 1
+            else -> {
+                var freshBreakout = false
+                val start = maxOf(0, index - breakoutLookback)
+                for (k in start until index) {
+                    val prevTop = series.cloudTop[k]
+                    if (!prevTop.isNaN() && closes[k] <= prevTop) {
+                        freshBreakout = true
+                        break
+                    }
+                }
+                if (freshBreakout) 2 else 3
+            }
+        }
+    }
+
     /** Wilson 95% 신뢰구간. */
     fun wilson(hits: Int, n: Int, z: Double = 1.96): Pair<Double, Double> {
         if (n <= 0) return 0.0 to 1.0

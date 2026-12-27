@@ -169,4 +169,42 @@ class StrategyOptimizerTest {
         assertEquals(false, persisted[a2.id]?.lastMatched)
         assertNotNull(persisted[a1.id]?.lastNotifiedDate)
     }
+
+    @Test fun ichimokuSignalsEncodeDecodePresetsAndCloudBreakoutAlert() {
+        // 모든 일목 신호 인코딩/디코딩 왕복 검증
+        for (sig in IchimokuSignalType.entries) {
+            val cond = AtomicCondition.IchimokuSignal(sig)
+            assertEquals(cond, AtomicCondition.decode(cond.encode()))
+            assertTrue(cond.label().isNotBlank())
+        }
+
+        // 100일 횡보 후 마지막 날 구름 상단 돌파하는 시계열
+        val start = LocalDate.of(2024, 1, 1)
+        val candles = List(120) { i ->
+            val c = if (i < 119) 100.0 else 125.0
+            Candle(start.plusDays(i.toLong()), c, 1_000_000.0, c + 1.0, c - 1.0)
+        }
+        val breakoutRule = StrategyRule(listOf(AtomicCondition.IchimokuSignal(IchimokuSignalType.CLOUD_BREAKOUT_DAY)))
+        val live = StrategyOptimizer.evaluateLatest(candles, breakoutRule)
+        assertTrue(live.valid)
+        assertTrue("Expected CLOUD_BREAKOUT_DAY to match on breakout bar", live.matched)
+
+        // 전일(횡보 구간)에는 미충족 확인
+        val prevDay = StrategyOptimizer.evaluateLatest(candles.dropLast(1), breakoutRule)
+        assertTrue(prevDay.valid)
+        assertFalse(prevDay.matched)
+
+        // OptimizationReport에 4대 일목 기법 프리셋이 함께 산출되고 오늘 충족 상태가 일치
+        val report = StrategyOptimizer.optimize(
+            rawCandles = oscillatingCandles(days = 500),
+            months = 12,
+            horizonDays = 10,
+            targetPct = 3.0,
+        )
+        assertEquals(4, report.ichimokuPresets.size)
+        for (preset in report.ichimokuPresets) {
+            val eval = StrategyOptimizer.evaluateLatest(oscillatingCandles(days = 500), preset.rule)
+            assertEquals(eval.matched, preset.todayMatched)
+        }
+    }
 }

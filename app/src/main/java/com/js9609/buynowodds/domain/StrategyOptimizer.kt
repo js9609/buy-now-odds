@@ -5,6 +5,86 @@ import java.util.Locale
 import kotlin.math.abs
 
 /**
+ * 일목균형표(9, 26, 52) 대표 매매 신호.
+ * 당일 돌파·골든크로스 같은 이벤트형 기법과 구름 위치·삼역호전 같은 상태형 조건을 모두 지원한다.
+ */
+enum class IchimokuSignalType(
+    val code: String,
+    val label: String,
+    val description: String,
+    val warmupBars: Int,
+) {
+    CLOUD_BREAKOUT_DAY(
+        code = "CB1",
+        label = "일목 구름 상단 돌파",
+        description = "전일 구름 안·아래 → 오늘 종가가 구름 상단을 상향 돌파",
+        warmupBars = 79,
+    ),
+    CLOUD_BREAKOUT_5D(
+        code = "CB5",
+        label = "일목 구름 돌파(5일 내)",
+        description = "종가가 구름 위이며 최근 5거래일 내 구름 상단을 돌파",
+        warmupBars = 83,
+    ),
+    TENKAN_CROSS_UP(
+        code = "TKX",
+        label = "일목 전환·기준 골든크로스",
+        description = "전환선(9)이 기준선(26)을 아래에서 위로 상향 돌파(호전 전환)",
+        warmupBars = 27,
+    ),
+    TENKAN_ABOVE_KIJUN(
+        code = "TKA",
+        label = "일목 전환선 > 기준선",
+        description = "단기 추세(전환선)가 중기 추세(기준선) 위에 위치(호전)",
+        warmupBars = 26,
+    ),
+    TRIPLE_BULLISH(
+        code = "TRI",
+        label = "일목 삼역호전",
+        description = "구름 위 + 전환선>기준선 + 후행스팬 호전(26일 전보다 상승)",
+        warmupBars = 78,
+    ),
+    BULLISH_CLOUD_ABOVE(
+        code = "BCA",
+        label = "일목 양운 위 상승",
+        description = "양운(선행스팬1≥2) 위에서 종가가 상승 추세 유지",
+        warmupBars = 78,
+    ),
+    ABOVE_CLOUD(
+        code = "ABV",
+        label = "일목 구름 위",
+        description = "종가가 구름대 상단 위에 위치",
+        warmupBars = 78,
+    ),
+    IN_CLOUD(
+        code = "INC",
+        label = "일목 구름 안",
+        description = "종가가 구름대 안에서 지지·횡보",
+        warmupBars = 78,
+    ),
+    BELOW_CLOUD(
+        code = "BLW",
+        label = "일목 구름 아래",
+        description = "종가가 구름대 하단 아래에 위치",
+        warmupBars = 78,
+    ),
+    ;
+
+    companion object {
+        /** 사용자가 1탭으로 바로 검증·알림 등록할 수 있는 대표 일목균형표 기법 4선. */
+        val CLASSIC_PRESETS: List<IchimokuSignalType> = listOf(
+            CLOUD_BREAKOUT_DAY,
+            TENKAN_CROSS_UP,
+            TRIPLE_BULLISH,
+            BULLISH_CLOUD_ABOVE,
+        )
+
+        fun fromCode(code: String): IchimokuSignalType? =
+            entries.firstOrNull { it.code.equals(code, ignoreCase = true) }
+    }
+}
+
+/**
  * 파라미터화된 단일 기술적 지표 조건.
  * 역방향 전략 탐색(StrategyOptimizer)과 일봉 조건 감시(AlertEvaluator)에서 동일 수식을 공유한다.
  */
@@ -106,6 +186,16 @@ sealed class AtomicCondition {
         override fun encode(): String = "CMA:$period:${if (above) 1 else 0}"
     }
 
+    /** 일목균형표(9, 26, 52) 구름 돌파·전환/기준 호전·삼역호전 신호. */
+    data class IchimokuSignal(
+        val signal: IchimokuSignalType,
+    ) : AtomicCondition() {
+        override val family: IndicatorType = IndicatorType.ICHIMOKU
+        override val warmupBars: Int = signal.warmupBars
+        override fun label(): String = signal.label
+        override fun encode(): String = "ICHI:${signal.code}"
+    }
+
     companion object {
         private fun fmtInt(v: Double): String =
             if (v == v.toInt().toDouble()) v.toInt().toString() else String.format(Locale.US, "%.1f", v)
@@ -160,6 +250,11 @@ sealed class AtomicCondition {
                     }
                     CloseVsMa(period, above)
                 }
+                "ICHI" -> {
+                    val code = p.getOrNull(1) ?: return null
+                    val sig = IchimokuSignalType.fromCode(code) ?: return null
+                    IchimokuSignal(sig)
+                }
                 else -> null
             }
         }
@@ -202,6 +297,7 @@ enum class ValidationVerdict(val label: String) {
     PASS("검증 통과"),
     HOLD("검증 보합"),
     WEAK("과최적화 주의"),
+    INSUFFICIENT("검증 표본 부족"),
 }
 
 data class StrategyCandidate(
@@ -214,6 +310,18 @@ data class StrategyCandidate(
     val todayMatched: Boolean,
     val todayDetails: List<String>,
 )
+
+/** 일목균형표 대표 기법 등 1탭 사전 검증 결과 (알림 등록과 동일 StrategyRule 공유). */
+data class PresetSignalResult(
+    val title: String,
+    val description: String,
+    val rule: StrategyRule,
+    val performance: SplitPerformance,
+    val todayMatched: Boolean,
+    val todayDetail: String,
+) {
+    val lowSample: Boolean get() = performance.n in 1 until Analyzer.MIN_SAMPLES
+}
 
 data class OptimizationReport(
     val asOf: LocalDate,
@@ -231,6 +339,7 @@ data class OptimizationReport(
     val overallBaselineProb: Double,
     val overallBaselineN: Int,
     val candidates: List<StrategyCandidate>,
+    val ichimokuPresets: List<PresetSignalResult> = emptyList(),
     val emptyReason: String? = null,
 )
 
@@ -260,8 +369,10 @@ object StrategyOptimizer {
         }
         val last = candles.lastIndex
         val closes = DoubleArray(candles.size) { candles[it].close }
+        val highs = DoubleArray(candles.size) { candles[it].high ?: candles[it].close }
+        val lows = DoubleArray(candles.size) { candles[it].low ?: candles[it].close }
         val volumes = DoubleArray(candles.size) { candles[it].volume ?: Double.NaN }
-        val cache = SeriesCache(closes, volumes)
+        val cache = SeriesCache(closes, highs, lows, volumes)
 
         var allValid = true
         var allMatched = true
@@ -322,9 +433,11 @@ object StrategyOptimizer {
         val asOf = candles[last].date
         val windowStart = asOf.minusMonths(months.toLong())
         val closes = DoubleArray(candles.size) { candles[it].close }
+        val highs = DoubleArray(candles.size) { candles[it].high ?: candles[it].close }
+        val lows = DoubleArray(candles.size) { candles[it].low ?: candles[it].close }
         val volumes = DoubleArray(candles.size) { candles[it].volume ?: Double.NaN }
         val target = targetPct / 100.0
-        val cache = SeriesCache(closes, volumes)
+        val cache = SeriesCache(closes, highs, lows, volumes)
 
         // 선택 기간 내 수익률 계산 가능한 전체 인덱스(보유기간 미래 참조 없음)
         val maxEntry = last - horizonDays
@@ -332,6 +445,26 @@ object StrategyOptimizer {
         for (i in 0..maxEntry) {
             if (candles[i].date >= windowStart) windowIndices.add(i)
         }
+
+        // 미리 각 진입일의 수익률과 목표 달성 여부 계산
+        val retByIdx = DoubleArray(candles.size) { Double.NaN }
+        val hitByIdx = BooleanArray(candles.size)
+        for (i in windowIndices) {
+            val r = (closes[i + horizonDays] - closes[i]) / closes[i]
+            retByIdx[i] = r
+            hitByIdx[i] = r >= target
+        }
+
+        // 일목균형표 대표 4대 기법(구름 상단 돌파·전환/기준 골든크로스·삼역호전·양운 위 상승)을 1탭 즉시 검증용으로 계산
+        val ichimokuPresets = evaluateIchimokuPresets(
+            windowIndices = windowIndices,
+            last = last,
+            closes = closes,
+            volumes = volumes,
+            retByIdx = retByIdx,
+            hitByIdx = hitByIdx,
+            cache = cache,
+        )
 
         if (windowIndices.size < minSamples) {
             return OptimizationReport(
@@ -346,17 +479,9 @@ object StrategyOptimizer {
                 trainStart = null, trainEnd = null, testStart = null, testEnd = null,
                 overallBaselineProb = 0.0, overallBaselineN = windowIndices.size,
                 candidates = emptyList(),
+                ichimokuPresets = ichimokuPresets,
                 emptyReason = "선택한 기간(${months}개월)의 유효 거래일이 ${windowIndices.size}일뿐이라 최소 ${minSamples}회 조건을 찾을 수 없어요. 1년~5년 이상으로 기간을 넓혀 보세요.",
             )
-        }
-
-        // 미리 각 진입일의 수익률과 목표 달성 여부 계산
-        val retByIdx = DoubleArray(candles.size) { Double.NaN }
-        val hitByIdx = BooleanArray(candles.size)
-        for (i in windowIndices) {
-            val r = (closes[i + horizonDays] - closes[i]) / closes[i]
-            retByIdx[i] = r
-            hitByIdx[i] = r >= target
         }
 
         // 엄밀한 시간순 70/30 분리: Train의 만기일(i + horizonDays)이 Test 시작일(splitCandleIdx)을 침범하지 않도록 격리
@@ -382,6 +507,7 @@ object StrategyOptimizer {
                 trainStart = null, trainEnd = null, testStart = null, testEnd = null,
                 overallBaselineProb = overallBaseProb, overallBaselineN = windowIndices.size,
                 candidates = emptyList(),
+                ichimokuPresets = ichimokuPresets,
                 emptyReason = "선택한 기간이 70/30 탐색·검증으로 나누기에 너무 짧아요. 기간을 넓히거나 보유기간을 줄여 보세요.",
             )
         }
@@ -503,7 +629,7 @@ object StrategyOptimizer {
             val (totLo, totHi) = Indicators.wilson(totHits, totN)
 
             val verdict = when {
-                teN < 5 || teBaseN == 0 -> ValidationVerdict.HOLD
+                teN < 5 || teBaseN == 0 -> ValidationVerdict.INSUFFICIENT
                 teProb - teBaseProb >= 0.02 -> ValidationVerdict.PASS
                 teProb - teBaseProb <= -0.03 -> ValidationVerdict.WEAK
                 else -> ValidationVerdict.HOLD
@@ -618,8 +744,59 @@ object StrategyOptimizer {
             overallBaselineProb = overallBaseProb,
             overallBaselineN = windowIndices.size,
             candidates = selected,
+            ichimokuPresets = ichimokuPresets,
             emptyReason = emptyReason,
         )
+    }
+
+    private fun evaluateIchimokuPresets(
+        windowIndices: List<Int>,
+        last: Int,
+        closes: DoubleArray,
+        volumes: DoubleArray,
+        retByIdx: DoubleArray,
+        hitByIdx: BooleanArray,
+        cache: SeriesCache,
+    ): List<PresetSignalResult> {
+        if (windowIndices.isEmpty() || last < 78) return emptyList()
+        return IchimokuSignalType.CLASSIC_PRESETS.map { sig ->
+            val cond = AtomicCondition.IchimokuSignal(sig)
+            var n = 0; var hits = 0; var sum = 0.0; var clusters = 0; var prev = -2
+            var baseN = 0; var baseHits = 0
+            for (i in windowIndices) {
+                val (v, m) = evalFast(cond, i, closes, volumes, cache)
+                if (!v) continue
+                baseN++
+                if (hitByIdx[i]) baseHits++
+                if (m) {
+                    n++
+                    if (hitByIdx[i]) hits++
+                    sum += retByIdx[i]
+                    if (i != prev + 1) clusters++
+                    prev = i
+                }
+            }
+            val (lo, hi) = Indicators.wilson(hits, n)
+            val (todayV, todayM, todayDesc) = evalSingleAt(cond, last, closes, volumes, cache)
+            PresetSignalResult(
+                title = sig.label,
+                description = sig.description,
+                rule = StrategyRule(listOf(cond)),
+                performance = SplitPerformance(
+                    n = n,
+                    hits = hits,
+                    hitProb = if (n == 0) 0.0 else hits.toDouble() / n,
+                    baselineProb = if (baseN == 0) 0.0 else baseHits.toDouble() / baseN,
+                    baselineN = baseN,
+                    meanReturn = if (n == 0) 0.0 else sum / n,
+                    clusters = clusters,
+                    ciLow = lo,
+                    ciHigh = hi,
+                ),
+                todayMatched = todayV && todayM,
+                todayDetail = todayDesc,
+            )
+        }
     }
 
     private fun buildAtomicGrid(): List<AtomicCondition> = buildList {
@@ -658,10 +835,24 @@ object StrategyOptimizer {
             add(AtomicCondition.CloseVsMa(p, above = true))
             add(AtomicCondition.CloseVsMa(p, above = false))
         }
+        // 6) 일목균형표(9, 26, 52): 구름 돌파(5일 내)·삼역호전·양운 위·전환>기준·구름 위치
+        for (sig in listOf(
+            IchimokuSignalType.CLOUD_BREAKOUT_5D,
+            IchimokuSignalType.TRIPLE_BULLISH,
+            IchimokuSignalType.BULLISH_CLOUD_ABOVE,
+            IchimokuSignalType.TENKAN_ABOVE_KIJUN,
+            IchimokuSignalType.ABOVE_CLOUD,
+            IchimokuSignalType.IN_CLOUD,
+            IchimokuSignalType.BELOW_CLOUD,
+        )) {
+            add(AtomicCondition.IchimokuSignal(sig))
+        }
     }
 
     private class SeriesCache(
         private val closes: DoubleArray,
+        private val highs: DoubleArray,
+        private val lows: DoubleArray,
         private val volumes: DoubleArray,
     ) {
         private val smaMap = HashMap<Int, DoubleArray>()
@@ -669,6 +860,7 @@ object StrategyOptimizer {
         private val macdMap = HashMap<String, Indicators.MacdSeries>()
         private val bbMap = HashMap<String, Indicators.BollingerSeries>()
         private val volMap = HashMap<Int, Indicators.VolumeSeries>()
+        private var ichiCache: Indicators.IchimokuSeries? = null
 
         fun sma(period: Int): DoubleArray = smaMap.getOrPut(period) { Indicators.sma(closes, period) }
         fun rsi(period: Int): DoubleArray = rsiMap.getOrPut(period) { Indicators.rsi(closes, period) }
@@ -683,6 +875,9 @@ object StrategyOptimizer {
                 val minValid = maxOf(5, (period * 3) / 4)
                 Indicators.volumeRatio(volumes, period, minValid)
             }
+
+        fun ichimoku(): Indicators.IchimokuSeries =
+            ichiCache ?: Indicators.ichimoku(highs, lows, closes).also { ichiCache = it }
     }
 
     private fun evalFast(
@@ -726,6 +921,54 @@ object StrategyOptimizer {
             val m = cache.sma(cond.period)[i]
             if (m.isNaN()) false to false
             else true to (if (cond.above) closes[i] > m else closes[i] < m)
+        }
+        is AtomicCondition.IchimokuSignal -> evalIchimokuFast(cond.signal, i, closes, cache.ichimoku())
+    }
+
+    private fun evalIchimokuFast(
+        sig: IchimokuSignalType,
+        i: Int,
+        closes: DoubleArray,
+        s: Indicators.IchimokuSeries,
+    ): Pair<Boolean, Boolean> = when (sig) {
+        IchimokuSignalType.CLOUD_BREAKOUT_DAY -> {
+            if (i < 78 || s.cloudTop[i].isNaN() || s.cloudTop[i - 1].isNaN()) false to false
+            else true to (closes[i] > s.cloudTop[i] && closes[i - 1] <= s.cloudTop[i - 1])
+        }
+        IchimokuSignalType.CLOUD_BREAKOUT_5D -> {
+            if (i < 82 || s.cloudTop[i].isNaN() || s.cloudTop[i - 5].isNaN()) false to false
+            else true to (Indicators.ichimokuBucket(closes, s, i) == 2)
+        }
+        IchimokuSignalType.TENKAN_CROSS_UP -> {
+            if (i < 26 || s.tenkan[i].isNaN() || s.kijun[i].isNaN() || s.tenkan[i - 1].isNaN() || s.kijun[i - 1].isNaN()) {
+                false to false
+            } else {
+                true to (s.tenkan[i] > s.kijun[i] && s.tenkan[i - 1] <= s.kijun[i - 1])
+            }
+        }
+        IchimokuSignalType.TENKAN_ABOVE_KIJUN -> {
+            if (s.tenkan[i].isNaN() || s.kijun[i].isNaN()) false to false
+            else true to (s.tenkan[i] > s.kijun[i])
+        }
+        IchimokuSignalType.TRIPLE_BULLISH -> {
+            if (i < 77 || s.cloudTop[i].isNaN() || s.tenkan[i].isNaN() || s.kijun[i].isNaN()) false to false
+            else true to (closes[i] > s.cloudTop[i] && s.tenkan[i] > s.kijun[i] && closes[i] > closes[i - 26])
+        }
+        IchimokuSignalType.BULLISH_CLOUD_ABOVE -> {
+            if (s.cloudTop[i].isNaN() || s.spanA[i].isNaN() || s.spanB[i].isNaN()) false to false
+            else true to (closes[i] > s.cloudTop[i] && s.spanA[i] >= s.spanB[i])
+        }
+        IchimokuSignalType.ABOVE_CLOUD -> {
+            if (s.cloudTop[i].isNaN()) false to false
+            else true to (closes[i] > s.cloudTop[i])
+        }
+        IchimokuSignalType.IN_CLOUD -> {
+            if (s.cloudTop[i].isNaN() || s.cloudBottom[i].isNaN()) false to false
+            else true to (closes[i] >= s.cloudBottom[i] && closes[i] <= s.cloudTop[i])
+        }
+        IchimokuSignalType.BELOW_CLOUD -> {
+            if (s.cloudBottom[i].isNaN()) false to false
+            else true to (closes[i] < s.cloudBottom[i])
         }
     }
 
@@ -777,6 +1020,22 @@ object StrategyOptimizer {
                     "종가 ${if (closes[i] > ma) ">" else "<"} ${cond.period}일선 ($sign${String.format(Locale.US, "%.1f", gap)}%)"
                 }
             }
+            is AtomicCondition.IchimokuSignal -> {
+                val s = cache.ichimoku()
+                val top = s.cloudTop[i]
+                val tenkan = s.tenkan[i]
+                val kijun = s.kijun[i]
+                if (top.isNaN() || tenkan.isNaN() || kijun.isNaN()) {
+                    "일목균형표 데이터 부족"
+                } else {
+                    val bucketLabel = IchimokuState.LABELS[Indicators.ichimokuBucket(closes, s, i)]
+                    val cloudGap = (closes[i] - top) / top * 100.0
+                    val gapSign = if (cloudGap >= 0) "+" else ""
+                    val tkLabel = if (tenkan > kijun) "전환>기준" else "전환≤기준"
+                    val cloudType = if (s.spanA[i] >= s.spanB[i]) "양운" else "음운"
+                    "일목 $bucketLabel($cloudType, 상단 대비 $gapSign${String.format(Locale.US, "%.1f", cloudGap)}%) · $tkLabel"
+                }
+            }
         }
         return Triple(v, m, desc)
     }
@@ -785,8 +1044,13 @@ object StrategyOptimizer {
         val dedup = LinkedHashMap<LocalDate, Candle>(rawCandles.size)
         for (c in rawCandles) {
             if (c.close.isFinite() && c.close > 0.0) {
-                val cleanVol = c.volume?.takeIf { it.isFinite() && it > 0.0 } ?: dedup[c.date]?.volume
-                dedup[c.date] = Candle(c.date, c.close, cleanVol)
+                val prev = dedup[c.date]
+                val cleanVol = c.volume?.takeIf { it.isFinite() && it > 0.0 } ?: prev?.volume
+                val cleanHigh = c.high?.takeIf { it.isFinite() && it > 0.0 }?.let { maxOf(it, c.close) }
+                    ?: prev?.high?.let { maxOf(it, c.close) }
+                val cleanLow = c.low?.takeIf { it.isFinite() && it > 0.0 }?.let { minOf(it, c.close) }
+                    ?: prev?.low?.let { minOf(it, c.close) }
+                dedup[c.date] = Candle(c.date, c.close, cleanVol, cleanHigh, cleanLow)
             }
         }
         return dedup.values.sortedBy { it.date }

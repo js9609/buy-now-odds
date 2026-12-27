@@ -440,4 +440,69 @@ class PriceRepositoryTest {
         file.writeText("M\t12\nT\t5.0\nH\t5,21\n")
         assertEquals(com.js9609.buynowodds.domain.IndicatorType.DEFAULT_SET, store.load().indicators)
     }
+
+    @Test fun ohlcRatioScalingAndCacheV3UpgradeFromV2() {
+        // 2:1 분할 전 raw close=200, high=210, low=190, adjclose=100 → 고가/저가도 0.5배(105/95)로 조정되어야 함
+        val yahooSplitOhlc = """
+            {
+              "chart": {
+                "result": [{
+                  "meta": { "exchangeTimezoneName": "UTC" },
+                  "timestamp": [1704153600, 1704240000],
+                  "indicators": {
+                    "quote": [{
+                      "high": [210.0, 108.0],
+                      "low": [190.0, 98.0],
+                      "close": [200.0, 104.0],
+                      "volume": [1000000, 2000000]
+                    }],
+                    "adjclose": [{ "adjclose": [100.0, 104.0] }]
+                  }
+                }]
+              }
+            }
+        """.trimIndent()
+        val parsed = PriceParsers.parseYahooChartJson(yahooSplitOhlc)
+        assertEquals(2, parsed.size)
+        assertEquals(105.0, parsed[0].high!!, 1e-6)
+        assertEquals(95.0, parsed[0].low!!, 1e-6)
+        assertEquals(108.0, parsed[1].high!!, 1e-6)
+        assertEquals(98.0, parsed[1].low!!, 1e-6)
+
+        // Stooq CSV high/low 파싱 확인
+        val stooq = PriceParsers.parseStooqCsv(sampleStooqCsv)
+        assertEquals(186.0, stooq[0].high!!, 1e-6)
+        assertEquals(184.0, stooq[0].low!!, 1e-6)
+
+        // v3 캐시 왕복 시 high/low 보존 및 v2 구캐시 자동 업그레이드 확인
+        val dir = tempFolder.newFolder("cache_v3")
+        val cache = FilePriceCache(dir)
+        cache.write("NVDA", CachedHistory(parsed, fetchedAtMillis = 5000L, source = "Yahoo Finance"))
+        val readBack = cache.read("NVDA")!!
+        assertTrue(readBack.hasOhlcSchema)
+        assertTrue(readBack.hasVolumeSchema)
+        assertEquals(105.0, readBack.candles[0].high!!, 1e-6)
+        assertEquals(95.0, readBack.candles[0].low!!, 1e-6)
+
+        File(dir, "V2OLD.csv").writeText("#Yahoo Finance|9000|v2\n2024-01-02,100.0,5000\n")
+        val v2 = cache.read("V2OLD")!!
+        assertTrue(v2.hasVolumeSchema)
+        assertFalse(v2.hasOhlcSchema)
+        var calls = 0
+        val repo = PriceRepository(
+            http = object : HttpClient {
+                override fun get(url: String, cancelToken: CancelToken?): String {
+                    calls++
+                    return yahooSplitOhlc
+                }
+            },
+            cache = cache,
+            nowMillis = { 9500L },
+            cacheTtlMillis = 100_000L,
+        )
+        val upgraded = repo.getHistory("V2OLD")
+        assertTrue(calls >= 1)
+        assertFalse(upgraded.fromCache)
+        assertEquals(105.0, upgraded.candles[0].high!!, 1e-6)
+    }
 }

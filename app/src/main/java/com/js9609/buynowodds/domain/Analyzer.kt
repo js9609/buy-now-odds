@@ -32,12 +32,17 @@ object Analyzer {
         val activeIndicators = IndicatorType.ordered(indicators)
         require(activeIndicators.isNotEmpty()) { "indicators must not be empty" }
 
-        // 비정상 가격 제거 → 동일 날짜 중복 제거(나중 종가 유지, 동일 날짜 유효 거래량 보존) → 날짜 오름차순 정렬
+        // 비정상 가격 제거 → 동일 날짜 중복 제거(나중 종가 유지, 동일 날짜 유효 거래량·고가·저가 보존) → 날짜 오름차순 정렬
         val dedup = LinkedHashMap<LocalDate, Candle>(rawCandles.size)
         for (c in rawCandles) {
             if (c.close.isFinite() && c.close > 0.0) {
-                val cleanVol = c.volume?.takeIf { it.isFinite() && it > 0.0 } ?: dedup[c.date]?.volume
-                dedup[c.date] = Candle(c.date, c.close, cleanVol)
+                val prev = dedup[c.date]
+                val cleanVol = c.volume?.takeIf { it.isFinite() && it > 0.0 } ?: prev?.volume
+                val cleanHigh = c.high?.takeIf { it.isFinite() && it > 0.0 }?.let { maxOf(it, c.close) }
+                    ?: prev?.high?.let { maxOf(it, c.close) }
+                val cleanLow = c.low?.takeIf { it.isFinite() && it > 0.0 }?.let { minOf(it, c.close) }
+                    ?: prev?.low?.let { minOf(it, c.close) }
+                dedup[c.date] = Candle(c.date, c.close, cleanVol, cleanHigh, cleanLow)
             }
         }
         val candles = dedup.values.sortedBy { it.date }
@@ -49,6 +54,8 @@ object Analyzer {
         }
 
         val closes = DoubleArray(candles.size) { candles[it].close }
+        val highs = DoubleArray(candles.size) { candles[it].high ?: candles[it].close }
+        val lows = DoubleArray(candles.size) { candles[it].low ?: candles[it].close }
         val volumes = DoubleArray(candles.size) { candles[it].volume ?: Double.NaN }
         val ma5 = Indicators.sma(closes, 5)
         val ma20 = Indicators.sma(closes, 20)
@@ -58,6 +65,7 @@ object Analyzer {
         val macdSeries = Indicators.macd(closes)
         val bbSeries = Indicators.bollinger(closes)
         val volSeries = Indicators.volumeRatio(volumes)
+        val ichiSeries = Indicators.ichimoku(highs, lows, closes)
 
         val last = candles.lastIndex
         val windowStart = candles[last].date.minusMonths(months.toLong())
@@ -68,12 +76,17 @@ object Analyzer {
         val useMacd = IndicatorType.MACD in indicators
         val useBb = IndicatorType.BOLLINGER in indicators
         val useVol = IndicatorType.VOLUME in indicators
+        val useIchi = IndicatorType.ICHIMOKU in indicators
+
+        fun ichiReady(i: Int): Boolean =
+            i >= 82 && !ichiSeries.cloudTop[i].isNaN() && !ichiSeries.cloudTop[i - 5].isNaN()
 
         fun validWithoutVol(i: Int): Boolean {
             if (useMa && ma120[i].isNaN()) return false
             if (useRsi && rsi[i].isNaN()) return false
             if (useMacd && macdSeries.histogram[i].isNaN()) return false
             if (useBb && bbSeries.percentB[i].isNaN()) return false
+            if (useIchi && !ichiReady(i)) return false
             return true
         }
 
@@ -91,6 +104,7 @@ object Analyzer {
             if (useMacd) addPart("M${Indicators.macdBucket(macdSeries.macd[i], macdSeries.histogram[i])}")
             if (useBb) addPart("B${Indicators.bollingerBucket(bbSeries.percentB[i])}")
             if (useVol) addPart("V${Indicators.volumeBucket(volSeries.ratio[i])}")
+            if (useIchi) addPart("I${Indicators.ichimokuBucket(closes, ichiSeries, i)}")
         }
 
         fun looseKey(i: Int): String = buildString {
@@ -105,6 +119,7 @@ object Analyzer {
             if (useMacd) addPart(if (macdSeries.histogram[i] >= 0.0) "M+" else "M-")
             if (useBb) addPart(if (bbSeries.percentB[i] < 0.5) "B-" else "B+")
             if (useVol) addPart(if (volSeries.ratio[i] >= 1.0) "V+" else "V-")
+            if (useIchi) addPart(if (closes[i] > ichiSeries.cloudTop[i]) "I+" else "I-")
         }
 
         fun pctReturn(from: Int, to: Int) = (closes[to] - closes[from]) / closes[from]
@@ -145,6 +160,41 @@ object Analyzer {
             )
         } else null
 
+        val todayIchi = if (
+            last >= 77 &&
+            !ichiSeries.cloudTop[last].isNaN() &&
+            !ichiSeries.tenkan[last].isNaN() &&
+            !ichiSeries.kijun[last].isNaN()
+        ) {
+            val top = ichiSeries.cloudTop[last]
+            val bot = ichiSeries.cloudBottom[last]
+            val tenkan = ichiSeries.tenkan[last]
+            val kijun = ichiSeries.kijun[last]
+            val chikouBull = last >= 26 && closes[last] > closes[last - 26]
+            val chikouBear = last >= 26 && closes[last] < closes[last - 26]
+            val tkBull = tenkan > kijun
+            val tkBear = tenkan < kijun
+            val fA = ichiSeries.futureSpanA[last]
+            val fB = ichiSeries.futureSpanB[last]
+            IchimokuState(
+                tenkan = tenkan,
+                kijun = kijun,
+                spanA = ichiSeries.spanA[last],
+                spanB = ichiSeries.spanB[last],
+                cloudTop = top,
+                cloudBottom = bot,
+                futureSpanA = fA,
+                futureSpanB = fB,
+                chikouBullish = chikouBull,
+                tenkanAboveKijun = tkBull,
+                bullishCloud = ichiSeries.spanA[last] >= ichiSeries.spanB[last],
+                futureBullishCloud = !fA.isNaN() && !fB.isNaN() && fA >= fB,
+                tripleBullish = closes[last] > top && tkBull && chikouBull,
+                tripleBearish = closes[last] < bot && tkBear && chikouBear,
+                bucket = Indicators.ichimokuBucket(closes, ichiSeries, last),
+            )
+        } else null
+
         val todayHasMa = !ma120[last].isNaN()
         val todayHasRsi = !rsi[last].isNaN()
         val today = MarketState(
@@ -160,6 +210,7 @@ object Analyzer {
             macd = todayMacd,
             bollinger = todayBb,
             volume = todayVol,
+            ichimoku = todayIchi,
         )
 
         val eligibleInWindow = (0 until last).filter { valid(it) && candles[it].date >= windowStart }

@@ -2,11 +2,13 @@ package com.js9609.buynowodds.domain
 
 import java.time.LocalDate
 
-/** 일봉 하나. close는 배당/분할 반영 종가(adjclose), volume은 일 거래량(없거나 0이면 null). */
+/** 일봉 하나. close는 배당/분할 반영 종가(adjclose), volume은 일 거래량, high/low는 동일 비율로 조정된 고가/저가(없으면 null). */
 data class Candle(
     val date: LocalDate,
     val close: Double,
     val volume: Double? = null,
+    val high: Double? = null,
+    val low: Double? = null,
 )
 
 /** 사용자가 자유롭게 ON/OFF 할 수 있는 기술적 지표 목록. */
@@ -21,6 +23,7 @@ enum class IndicatorType(
     MACD("MACD", "MACD (12, 26, 9)", "추세 전환·모멘텀", 34),
     BOLLINGER("볼린저", "볼린저밴드 (20, ±2σ)", "최근 가격 변동폭 내 위치", 20),
     VOLUME("거래량", "거래량 비율 (20일 평균)", "평소 대비 수급 강도", 20),
+    ICHIMOKU("일목균형표", "일목균형표 (9, 26, 52)", "구름대 돌파·전환/기준·후행스팬", 83),
     ;
 
     companion object {
@@ -76,6 +79,33 @@ data class VolumeState(
     }
 }
 
+data class IchimokuState(
+    val tenkan: Double,          // 전환선(9)
+    val kijun: Double,           // 기준선(26)
+    val spanA: Double,           // 오늘 차트의 선행스팬1 (26일 전 계산값)
+    val spanB: Double,           // 오늘 차트의 선행스팬2 (26일 전 계산값)
+    val cloudTop: Double,        // 구름 상단 max(spanA, spanB)
+    val cloudBottom: Double,     // 구름 하단 min(spanA, spanB)
+    val futureSpanA: Double,     // 26일 앞 선행 구름 스팬1
+    val futureSpanB: Double,     // 26일 앞 선행 구름 스팬2
+    val chikouBullish: Boolean,  // 후행스팬 호전 (오늘 종가 > 26일 전 종가)
+    val tenkanAboveKijun: Boolean,
+    val bullishCloud: Boolean,   // 양운(spanA >= spanB)
+    val futureBullishCloud: Boolean,
+    val tripleBullish: Boolean,  // 삼역호전 (구름 위 + 전환>기준 + 후행 호전)
+    val tripleBearish: Boolean,  // 삼역역전 (구름 아래 + 전환<기준 + 후행 역전)
+    val bucket: Int,             // 0:구름 아래, 1:구름 안, 2:구름 돌파(5일 내), 3:구름 위
+) {
+    val label: String get() = LABELS[bucket]
+    val looseLabel: String get() = if (bucket >= 2) "일목 구름 위" else "일목 구름 안·아래"
+    val cloudTypeLabel: String get() = if (bullishCloud) "양운" else "음운"
+    val futureCloudLabel: String get() = if (futureBullishCloud) "앞구름 양운" else "앞구름 음운"
+
+    companion object {
+        val LABELS = listOf("구름 아래", "구름 안", "구름 돌파", "구름 위")
+    }
+}
+
 /** 오늘의 지표 상태. 워밍업/데이터가 충분한 지표는 항상 채워 UI·공유에서 활용할 수 있게 한다. */
 data class MarketState(
     val close: Double,
@@ -90,6 +120,7 @@ data class MarketState(
     val macd: MacdState? = null,
     val bollinger: BollingerState? = null,
     val volume: VolumeState? = null,
+    val ichimoku: IchimokuState? = null,
 ) {
     val hasMa: Boolean get() = !ma120.isNaN() && maOrder.isNotEmpty()
     val hasRsi: Boolean get() = !rsi.isNaN() && rsiBucket in RSI_LABELS.indices

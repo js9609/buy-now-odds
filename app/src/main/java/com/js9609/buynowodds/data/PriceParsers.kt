@@ -43,6 +43,8 @@ object PriceParsers {
             ?.optJSONObject(0)?.optJSONArray("adjclose")
         val quoteObj = indicators.optJSONArray("quote")?.optJSONObject(0)
         val closeArray = quoteObj?.optJSONArray("close")
+        val highArray = quoteObj?.optJSONArray("high")
+        val lowArray = quoteObj?.optJSONArray("low")
         val volumeArray = quoteObj?.optJSONArray("volume")
         if (adjArray == null && closeArray == null) return emptyList()
 
@@ -55,16 +57,28 @@ object PriceParsers {
             val ts = timestamps.optLong(i, Long.MIN_VALUE)
             if (ts == Long.MIN_VALUE) continue
 
+            val rawClose = closeArray?.optPositiveDouble(i)
             val price = if (hasAdjSeries) {
                 adjArray?.optPositiveDouble(i)
-                    ?: if (i == lastIdx) closeArray?.optPositiveDouble(i) else null
+                    ?: if (i == lastIdx) rawClose else null
             } else {
-                closeArray?.optPositiveDouble(i)
+                rawClose
             } ?: continue
 
+            val factor = if (hasAdjSeries && rawClose != null && rawClose > 0.0) price / rawClose else 1.0
+            val adjHigh = if (factor.isFinite() && factor > 0.0) {
+                highArray?.optPositiveDouble(i)?.let { (it * factor).takeIf { v -> v.isFinite() && v > 0.0 } }
+            } else null
+            val adjLow = if (factor.isFinite() && factor > 0.0) {
+                lowArray?.optPositiveDouble(i)?.let { (it * factor).takeIf { v -> v.isFinite() && v > 0.0 } }
+            } else null
+
             val date = Instant.ofEpochSecond(ts).atZone(zone).toLocalDate()
-            val volume = volumeArray?.optPositiveDouble(i) ?: byDate[date]?.volume
-            byDate[date] = Candle(date, price, volume)
+            val prev = byDate[date]
+            val volume = volumeArray?.optPositiveDouble(i) ?: prev?.volume
+            val high = adjHigh?.let { maxOf(it, price) } ?: prev?.high?.let { maxOf(it, price) }
+            val low = adjLow?.let { minOf(it, price) } ?: prev?.low?.let { minOf(it, price) }
+            byDate[date] = Candle(date, price, volume, high, low)
         }
         return byDate.values.sortedBy { it.date }
     }
@@ -185,6 +199,8 @@ object PriceParsers {
         if (lines.size < 2) return emptyList()
         val header = lines.first().removePrefix("\uFEFF").split(",").map { it.trim().lowercase(Locale.ROOT) }
         val dateIdx = header.indexOf("date")
+        val highIdx = header.indexOf("high")
+        val lowIdx = header.indexOf("low")
         val closeIdx = header.indexOf("close")
         val volumeIdx = header.indexOf("volume")
         if (dateIdx < 0 || closeIdx < 0) return emptyList()
@@ -199,7 +215,13 @@ object PriceParsers {
             val volume = if (volumeIdx in cols.indices) {
                 cols[volumeIdx].trim().toDoubleOrNull()?.takeIf { it.isFinite() && it > 0.0 }
             } else null
-            byDate[date] = Candle(date, close, volume)
+            val high = if (highIdx in cols.indices) {
+                cols[highIdx].trim().toDoubleOrNull()?.takeIf { it.isFinite() && it > 0.0 }?.let { maxOf(it, close) }
+            } else null
+            val low = if (lowIdx in cols.indices) {
+                cols[lowIdx].trim().toDoubleOrNull()?.takeIf { it.isFinite() && it > 0.0 }?.let { minOf(it, close) }
+            } else null
+            byDate[date] = Candle(date, close, volume, high, low)
         }
         return byDate.values.sortedBy { it.date }
     }

@@ -92,6 +92,7 @@ import com.js9609.buynowodds.data.SymbolItem
 import com.js9609.buynowodds.domain.Analysis
 import com.js9609.buynowodds.domain.BollingerState
 import com.js9609.buynowodds.domain.HorizonStats
+import com.js9609.buynowodds.domain.IchimokuState
 import com.js9609.buynowodds.domain.IndicatorType
 import com.js9609.buynowodds.domain.MacdState
 import com.js9609.buynowodds.domain.MarketState
@@ -1231,7 +1232,12 @@ private fun ResultScreen(state: UiState, vm: MainViewModel) {
             LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
         }
 
-        // M3 FilterChip 자체 상하 터치 패딩(8dp)을 활용해 4개 조건 칩 행을 밀도 있게 묶어 히어로 카드를 첫 화면에 노출
+        ResultTabSwitch(
+            selected = state.resultTab,
+            onSelect = vm::selectResultTab,
+        )
+
+        // M3 FilterChip 자체 상하 터치 패딩(8dp)을 활용해 조건 칩 행을 밀도 있게 묶어 히어로 카드를 첫 화면에 노출
         Column(verticalArrangement = Arrangement.spacedBy(0.dp)) {
             // 1) 과거 분석 기간 칩 (단일 선택)
             LabeledChipRow(label = "과거") {
@@ -1421,11 +1427,6 @@ private fun ResultScreen(state: UiState, vm: MainViewModel) {
                 )
             }
         }
-
-        ResultTabSwitch(
-            selected = state.resultTab,
-            onSelect = vm::selectResultTab,
-        )
 
         val nextMonths = Presets.nextWiderMonths(state.months)
 
@@ -2126,6 +2127,7 @@ private fun TodayStateCard(symbol: SymbolItem, analysis: Analysis, fetch: FetchR
                     IndicatorType.MACD -> today.macd?.let { MacdStateSection(it) }
                     IndicatorType.BOLLINGER -> today.bollinger?.let { BollingerStateSection(it, symbol.market) }
                     IndicatorType.VOLUME -> today.volume?.let { VolumeStateSection(it) }
+                    IndicatorType.ICHIMOKU -> today.ichimoku?.let { IchimokuStateSection(today.close, it, symbol.market) }
                 }
             }
 
@@ -2416,6 +2418,144 @@ private fun VolumeStateSection(vol: VolumeState) {
         }
         Text(
             text = "구간 분류: 침체(<0.7배) · 평균 미만(0.7~1배) · 평균 이상(1~1.5배) · 급증(≥1.5배)",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun IchimokuStateSection(close: Double, ichi: IchimokuState, market: Market) {
+    val oddsColors = LocalOddsColors.current
+    val cloudSpan = (ichi.cloudTop - ichi.cloudBottom).coerceAtLeast(1e-9)
+    // 3구간 시각 바: [0..0.30] 구름 아래, [0.30..0.70] 구름 안, [0.70..1.00] 구름 위
+    val markerFraction = when {
+        close < ichi.cloudBottom -> {
+            val belowRatio = ((ichi.cloudBottom - close) / maxOf(cloudSpan, ichi.cloudBottom * 0.05)).coerceIn(0.0, 1.0)
+            (0.28 - belowRatio * 0.24).toFloat()
+        }
+        close <= ichi.cloudTop -> {
+            val inRatio = ((close - ichi.cloudBottom) / cloudSpan).coerceIn(0.0, 1.0)
+            (0.30 + inRatio * 0.40).toFloat()
+        }
+        else -> {
+            val aboveRatio = ((close - ichi.cloudTop) / maxOf(cloudSpan, ichi.cloudTop * 0.05)).coerceIn(0.0, 1.0)
+            (0.72 + aboveRatio * 0.24).toFloat()
+        }
+    }
+    val cloudColor = if (ichi.bullishCloud) oddsColors.positiveContainer else oddsColors.negativeContainer
+    val markerColor = when (ichi.bucket) {
+        0 -> oddsColors.negative
+        1 -> oddsColors.warning
+        else -> oddsColors.positive
+    }
+
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Text(
+                text = "일목균형표(9·26·52): ${ichi.label}",
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = FontWeight.SemiBold,
+            )
+            Surface(
+                shape = RoundedCornerShape(6.dp),
+                color = if (ichi.bullishCloud) oddsColors.positiveContainer else oddsColors.negativeContainer,
+            ) {
+                Text(
+                    text = ichi.cloudTypeLabel,
+                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = if (ichi.bullishCloud) oddsColors.positive else oddsColors.negative,
+                )
+            }
+            if (ichi.tripleBullish) {
+                Surface(shape = RoundedCornerShape(6.dp), color = oddsColors.positiveContainer) {
+                    Text(
+                        text = "삼역호전",
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = oddsColors.positive,
+                    )
+                }
+            } else if (ichi.tripleBearish) {
+                Surface(shape = RoundedCornerShape(6.dp), color = oddsColors.negativeContainer) {
+                    Text(
+                        text = "삼역역전",
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = oddsColors.negative,
+                    )
+                }
+            }
+        }
+
+        // 구름대 대비 현재가 위치 시각화 바
+        BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+            val totalWidth = maxWidth
+            Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(14.dp)
+                        .clip(RoundedCornerShape(7.dp))
+                        .background(MaterialTheme.colorScheme.outline.copy(alpha = 0.25f)),
+                ) {
+                    // 중앙 구름대(30%~70%) 강조 영역
+                    Box(
+                        modifier = Modifier
+                            .offset(x = totalWidth * 0.30f)
+                            .width(totalWidth * 0.40f)
+                            .fillMaxHeight()
+                            .background(cloudColor),
+                    )
+                    // 현재가 위치 마커
+                    Box(
+                        modifier = Modifier
+                            .offset(x = (totalWidth * markerFraction - 5.dp).coerceIn(0.dp, (totalWidth - 10.dp).coerceAtLeast(0.dp)))
+                            .align(Alignment.CenterStart)
+                            .size(10.dp)
+                            .clip(RoundedCornerShape(5.dp))
+                            .background(markerColor),
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text("구름 아래", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text("구름대 (${ichi.cloudTypeLabel})", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text("구름 위", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            MiniMetric("구름 상단", formatPrice(ichi.cloudTop, market), Modifier.weight(1f))
+            MiniMetric("구름 하단", formatPrice(ichi.cloudBottom, market), Modifier.weight(1f))
+            MiniMetric(
+                "전환/기준",
+                if (ichi.tenkanAboveKijun) "호전(↑)" else "역전(↓)",
+                Modifier.weight(1f),
+            )
+        }
+
+        Text(
+            text = "전환(9) ${formatPrice(ichi.tenkan, market)} · 기준(26) ${formatPrice(ichi.kijun, market)} · 후행스팬 ${if (ichi.chikouBullish) "호전" else "약세"} · ${ichi.futureCloudLabel}",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Text(
+            text = "구간 분류: 구름 아래 · 구름 안 · 구름 돌파(5일 내) · 구름 위",
             style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )

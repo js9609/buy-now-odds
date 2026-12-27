@@ -114,7 +114,7 @@ class PriceRepository(
 
         val cached = cache?.read(symbol)
         val checkNow = nowMillis()
-        if (!forceRefresh && cached != null && cached.hasVolumeSchema && (checkNow - cached.fetchedAtMillis) in 0..cacheTtlMillis) {
+        if (!forceRefresh && cached != null && cached.hasOhlcSchema && (checkNow - cached.fetchedAtMillis) in 0..cacheTtlMillis) {
             return FetchResult(cached.candles, cached.source, fromCache = true, stale = false)
         }
 

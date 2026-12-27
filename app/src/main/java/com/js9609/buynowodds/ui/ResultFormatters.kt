@@ -56,7 +56,7 @@ object ResultFormatters {
     fun formatIndicatorListShort(indicators: Set<IndicatorType>): String =
         IndicatorType.ordered(indicators).joinToString("·") { it.shortLabel }
 
-    /** 선택한 지표들만 반영한 오늘 상태 한 줄 요약 (예: "정배열 · RSI 50~70 · MACD 상승 강화"). */
+    /** 선택한 지표들만 반영한 오늘 상태 한 줄 요약 (예: "정배열 · RSI 50~70 · 일목 구름 돌파"). */
     fun formatTodaySummary(today: MarketState, indicators: Set<IndicatorType>): String =
         IndicatorType.ordered(indicators).mapNotNull { ind ->
             when (ind) {
@@ -65,6 +65,7 @@ object ResultFormatters {
                 IndicatorType.MACD -> today.macd?.let { "MACD ${it.label}" }
                 IndicatorType.BOLLINGER -> today.bollinger?.let { "볼린저 ${it.label}" }
                 IndicatorType.VOLUME -> today.volume?.label
+                IndicatorType.ICHIMOKU -> today.ichimoku?.let { "일목 ${it.label}" }
             }
         }.joinToString(" · ")
 
@@ -81,6 +82,7 @@ object ResultFormatters {
                 IndicatorType.MACD -> today.macd?.looseLabel
                 IndicatorType.BOLLINGER -> today.bollinger?.looseLabel
                 IndicatorType.VOLUME -> today.volume?.looseLabel
+                IndicatorType.ICHIMOKU -> today.ichimoku?.looseLabel
             }
         }
         return "세부 조건 표본이 적어 큰 기준(${parts.joinToString(" · ")})으로 넓혀 찾았어요."
@@ -266,6 +268,10 @@ object ResultFormatters {
                 IndicatorType.MACD -> analysis.today.macd?.let { "MACD ${it.label} (${formatSignedNumber(it.histogram)})" }
                 IndicatorType.BOLLINGER -> analysis.today.bollinger?.let { "볼린저 ${it.label} (밴드 위치 ${formatPct0(it.percentB * 100)})" }
                 IndicatorType.VOLUME -> analysis.today.volume?.let { "거래량 ${it.label} (${String.format(Locale.US, "%.2f", it.ratio)}배)" }
+                IndicatorType.ICHIMOKU -> analysis.today.ichimoku?.let {
+                    val extra = if (it.tripleBullish) "·삼역호전" else if (it.tripleBearish) "·삼역역전" else ""
+                    "일목 ${it.label}(${it.cloudTypeLabel}$extra)"
+                }
             }
         }.joinToString(", ")
         appendLine("오늘 상태(${analysis.asOf}): $stateParts")

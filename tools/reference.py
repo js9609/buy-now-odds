@@ -180,6 +180,53 @@ def volume_bucket(r: float) -> int:
     return 3
 
 
+def ichimoku(
+    highs: List[float],
+    lows: List[float],
+    closes: List[float],
+    tenkan_p: int = 9,
+    kijun_p: int = 26,
+    senkou_b_p: int = 52,
+    disp: int = 26,
+):
+    n = len(closes)
+    eff_h = [max(h, c) if (h is not None and math.isfinite(h) and h > 0.0) else c for h, c in zip(highs, closes)]
+    eff_l = [min(l, c) if (l is not None and math.isfinite(l) and l > 0.0) else c for l, c in zip(lows, closes)]
+
+    def midpoint(p: int) -> List[float]:
+        out = [math.nan] * n
+        for i in range(p - 1, n):
+            out[i] = (max(eff_h[i - p + 1 : i + 1]) + min(eff_l[i - p + 1 : i + 1])) / 2.0
+        return out
+
+    tenkan = midpoint(tenkan_p)
+    kijun = midpoint(kijun_p)
+    f_span_a = [(tenkan[i] + kijun[i]) / 2.0 if not math.isnan(tenkan[i]) and not math.isnan(kijun[i]) else math.nan for i in range(n)]
+    f_span_b = midpoint(senkou_b_p)
+    span_a = [math.nan] * n
+    span_b = [math.nan] * n
+    c_top = [math.nan] * n
+    c_bot = [math.nan] * n
+    for i in range(disp, n):
+        a, b = f_span_a[i - disp], f_span_b[i - disp]
+        span_a[i], span_b[i] = a, b
+        if not math.isnan(a) and not math.isnan(b):
+            c_top[i], c_bot[i] = max(a, b), min(a, b)
+    return tenkan, kijun, span_a, span_b, c_top, c_bot
+
+
+def ichimoku_bucket(closes: List[float], c_top: List[float], c_bot: List[float], idx: int, lookback: int = 5) -> int:
+    c = closes[idx]
+    if c < c_bot[idx]:
+        return 0
+    if c <= c_top[idx]:
+        return 1
+    for k in range(max(0, idx - lookback), idx):
+        if not math.isnan(c_top[k]) and closes[k] <= c_top[k]:
+            return 2
+    return 3
+
+
 def subtract_months(d: dt.date, months: int) -> dt.date:
     y = d.year
     m = d.month - months
@@ -190,7 +237,7 @@ def subtract_months(d: dt.date, months: int) -> dt.date:
     return dt.date(y, m, min(d.day, max_day))
 
 
-WARMUP_MAP = {"MA": 120, "RSI": 15, "MACD": 34, "BOLLINGER": 20, "VOLUME": 20}
+WARMUP_MAP = {"MA": 120, "RSI": 15, "MACD": 34, "BOLLINGER": 20, "VOLUME": 20, "ICHIMOKU": 83}
 
 
 def analyze(
@@ -205,13 +252,18 @@ def analyze(
     assert clean_horizons and all(1 <= h <= 365 for h in clean_horizons)
     ind_set = set(indicators)
     assert ind_set
-    dedup: Dict[dt.date, Tuple[float, float]] = {}
+    dedup: Dict[dt.date, Tuple[float, float, float, float]] = {}
     for row in raw_candles:
         d, c = row[0], row[1]
-        prev_v = dedup[d][1] if d in dedup else math.nan
+        prev = dedup.get(d)
+        prev_v = prev[1] if prev else math.nan
+        prev_h = prev[2] if prev else math.nan
+        prev_l = prev[3] if prev else math.nan
         v = row[2] if len(row) > 2 and row[2] is not None and math.isfinite(row[2]) and row[2] > 0.0 else prev_v
+        h = row[3] if len(row) > 3 and row[3] is not None and math.isfinite(row[3]) and row[3] > 0.0 else prev_h
+        l = row[4] if len(row) > 4 and row[4] is not None and math.isfinite(row[4]) and row[4] > 0.0 else prev_l
         if math.isfinite(c) and c > 0.0:
-            dedup[d] = (c, v)
+            dedup[d] = (c, v, h, l)
     candles = sorted(dedup.items(), key=lambda kv: kv[0])
     warmup = max(WARMUP_MAP[k] for k in ind_set)
     if len(candles) < warmup + clean_horizons[0] + 5:
@@ -219,6 +271,8 @@ def analyze(
 
     closes = [kv[1][0] for kv in candles]
     vols = [kv[1][1] for kv in candles]
+    highs = [kv[1][2] if not math.isnan(kv[1][2]) else kv[1][0] for kv in candles]
+    lows = [kv[1][3] if not math.isnan(kv[1][3]) else kv[1][0] for kv in candles]
     ma5 = sma(closes, 5)
     ma20 = sma(closes, 20)
     ma60 = sma(closes, 60)
@@ -227,6 +281,7 @@ def analyze(
     m_line, s_line, m_hist = macd(closes)
     _, _, _, bb_pb = bollinger(closes)
     _, vol_r = volume_ratio(vols)
+    i_tenkan, i_kijun, i_sa, i_sb, i_top, i_bot = ichimoku(highs, lows, closes)
 
     last = len(candles) - 1
     win_start = subtract_months(candles[last][0], months)
@@ -242,6 +297,8 @@ def analyze(
         if "BOLLINGER" in ind_set and math.isnan(bb_pb[i]):
             return False
         if "VOLUME" in ind_set and math.isnan(vol_r[i]):
+            return False
+        if "ICHIMOKU" in ind_set and (i < 82 or math.isnan(i_top[i]) or math.isnan(i_top[i - 5])):
             return False
         return True
 
@@ -260,6 +317,8 @@ def analyze(
             parts.append(f"B{bollinger_bucket(bb_pb[i])}")
         if "VOLUME" in ind_set:
             parts.append(f"V{volume_bucket(vol_r[i])}")
+        if "ICHIMOKU" in ind_set:
+            parts.append(f"I{ichimoku_bucket(closes, i_top, i_bot, i)}")
         return "|".join(parts)
 
     def loose_k(i: int) -> str:
@@ -274,6 +333,8 @@ def analyze(
             parts.append("B-" if bb_pb[i] < 0.5 else "B+")
         if "VOLUME" in ind_set:
             parts.append("V+" if vol_r[i] >= 1.0 else "V-")
+        if "ICHIMOKU" in ind_set:
+            parts.append("I+" if closes[i] > i_top[i] else "I-")
         return "|".join(parts)
 
     def pct_ret(a: int, b: int) -> float:
@@ -326,11 +387,12 @@ def analyze(
         "macd": (m_line[last], s_line[last], m_hist[last]),
         "bb_percent_b": bb_pb[last],
         "vol_ratio": vol_r[last],
+        "ichimoku": (i_tenkan[last], i_kijun[last], i_sa[last], i_sb[last], ichimoku_bucket(closes, i_top, i_bot, last) if not math.isnan(i_top[last]) else -1),
         "horizons": horizons_out,
     }
 
 
-def _demo_vector() -> List[Tuple[dt.date, float, float]]:
+def _demo_vector() -> List[Tuple[dt.date, float, float, float, float]]:
     start = dt.date(2022, 1, 1)
     out = []
     price = 100.0
@@ -338,7 +400,10 @@ def _demo_vector() -> List[Tuple[dt.date, float, float]]:
         step = math.sin(i * 0.13) * 1.8 + math.cos(i * 0.047) * 1.1 + 0.06
         price = max(10.0, price + step)
         vol = round(1_000_000.0 * (1.0 + 0.65 * math.sin(i * 0.27) + 0.35 * math.cos(i * 0.11)), 2)
-        out.append((start + dt.timedelta(days=i), round(price, 4), vol))
+        c = round(price, 4)
+        h = round(c + 1.2 + abs(math.sin(i * 0.19)), 4)
+        l = round(max(1.0, c - 1.1 - abs(math.cos(i * 0.17))), 4)
+        out.append((start + dt.timedelta(days=i), c, vol, h, l))
     return out
 
 
@@ -346,3 +411,4 @@ if __name__ == "__main__":
     vec = _demo_vector()
     print("MA+RSI:", analyze(vec, months=12, target_pct=3.0, horizon_days=(5, 21, 63), indicators=("MA", "RSI")))
     print("MACD+BB+VOL:", analyze(vec, months=12, target_pct=3.0, horizon_days=(5, 21), indicators=("MACD", "BOLLINGER", "VOLUME")))
+    print("ICHIMOKU:", analyze(vec, months=12, target_pct=3.0, horizon_days=(5, 21), indicators=("ICHIMOKU",)))
