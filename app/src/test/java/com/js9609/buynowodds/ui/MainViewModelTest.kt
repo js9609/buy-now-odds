@@ -460,4 +460,48 @@ class MainViewModelTest {
         advanceUntilIdle()
         assertEquals(listOf(63), vmReloaded.state.value.selectedHorizons)
     }
+
+    @Test fun indicatorToggleMin1WarningPersistenceAndMissingVolumeRecovery() = runTest(testDispatcher) {
+        val prefsFile = tempFolder.newFile("prefs_ind_vm.tsv")
+        val prefsStore = UserPrefsStore(prefsFile)
+        val http = object : HttpClient {
+            // yahooSeriesJson()에는 volume 배열이 없으므로 VOLUME 활성화 시 MISSING_VOLUME 유도
+            override fun get(url: String, cancelToken: CancelToken?): String = yahooSeriesJson(days = 260)
+        }
+        val vm = MainViewModel(PriceRepository(http), prefsStore = prefsStore, ioDispatcher = testDispatcher, searchDebounceMs = 0L)
+        vm.selectSymbol(SymbolItem("AAPL", "애플", Market.US), openResultImmediately = true)
+        advanceUntilIdle()
+        assertEquals(com.js9609.buynowodds.domain.IndicatorType.DEFAULT_SET, vm.state.value.selectedIndicators)
+        assertNotNull(vm.state.value.analysis)
+
+        // MACD + BOLLINGER 추가 → 4개 선택(tooManyIndicators = true)
+        vm.toggleIndicator(com.js9609.buynowodds.domain.IndicatorType.MACD)
+        assertFalse(vm.state.value.tooManyIndicators)
+        vm.toggleIndicator(com.js9609.buynowodds.domain.IndicatorType.BOLLINGER)
+        assertTrue(vm.state.value.tooManyIndicators)
+        assertEquals(4, vm.state.value.analysis!!.indicators.size)
+
+        // 거래량 없는 데이터에서 VOLUME 켜기 → ErrorKind.MISSING_VOLUME
+        vm.toggleIndicator(com.js9609.buynowodds.domain.IndicatorType.VOLUME)
+        assertEquals(ErrorKind.MISSING_VOLUME, vm.state.value.errorKind)
+        assertNull(vm.state.value.analysis)
+
+        // 1탭 복구: 거래량 제외하고 즉시 재계산
+        vm.disableVolumeAndRecompute()
+        assertNull(vm.state.value.errorKind)
+        assertNotNull(vm.state.value.analysis)
+        assertFalse(com.js9609.buynowodds.domain.IndicatorType.VOLUME in vm.state.value.selectedIndicators)
+
+        // 최소 1개 유지 가드
+        vm.toggleIndicator(com.js9609.buynowodds.domain.IndicatorType.MA)
+        vm.toggleIndicator(com.js9609.buynowodds.domain.IndicatorType.RSI)
+        vm.toggleIndicator(com.js9609.buynowodds.domain.IndicatorType.BOLLINGER)
+        assertEquals(setOf(com.js9609.buynowodds.domain.IndicatorType.MACD), vm.state.value.selectedIndicators)
+        vm.toggleIndicator(com.js9609.buynowodds.domain.IndicatorType.MACD)
+        assertEquals(setOf(com.js9609.buynowodds.domain.IndicatorType.MACD), vm.state.value.selectedIndicators)
+        assertNotNull(vm.state.value.indicatorHint)
+
+        advanceUntilIdle()
+        assertEquals(setOf(com.js9609.buynowodds.domain.IndicatorType.MACD), prefsStore.load().indicators)
+    }
 }

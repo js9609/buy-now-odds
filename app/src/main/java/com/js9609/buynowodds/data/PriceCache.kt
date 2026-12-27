@@ -1,6 +1,8 @@
 package com.js9609.buynowodds.data
 
+import com.js9609.buynowodds.domain.Analyzer
 import com.js9609.buynowodds.domain.Candle
+import com.js9609.buynowodds.domain.IndicatorType
 import java.io.File
 import java.time.LocalDate
 import java.util.Locale
@@ -9,6 +11,7 @@ data class CachedHistory(
     val candles: List<Candle>,
     val fetchedAtMillis: Long,
     val source: String,
+    val hasVolumeSchema: Boolean = true,
 )
 
 interface PriceCache {
@@ -17,7 +20,7 @@ interface PriceCache {
 }
 
 /**
- * 종목별 일봉을 CSV 파일로 캐싱한다.
+ * 종목별 일봉(종가+거래량)을 CSV 파일로 캐싱한다.
  * 동기화 락 + File.createTempFile + 단조 타임스탬프 검사로 동시 읽기/쓰기 및 역전 덮어쓰기를 방지한다.
  */
 class FilePriceCache(private val dir: File) : PriceCache {
@@ -48,21 +51,24 @@ class FilePriceCache(private val dir: File) : PriceCache {
             if (meta.size < 2) return null
             val source = meta[0]
             val fetchedAt = meta[1].toLong()
+            val hasVolumeSchema = meta.getOrNull(2) == CACHE_SCHEMA_V2
             val candles = ArrayList<Candle>(lines.size - 1)
             for (i in 1 until lines.size) {
                 val parts = lines[i].split(",")
-                if (parts.size != 2) continue
+                if (parts.size < 2) continue
                 val date = LocalDate.parse(parts[0])
                 val close = parts[1].toDouble()
-                if (close.isFinite() && close > 0.0) candles.add(Candle(date, close))
+                val volume = parts.getOrNull(2)?.takeIf { it.isNotEmpty() }?.toDoubleOrNull()
+                    ?.takeIf { it.isFinite() && it > 0.0 }
+                if (close.isFinite() && close > 0.0) candles.add(Candle(date, close, volume))
             }
-            if (candles.isEmpty()) null else CachedHistory(candles, fetchedAt, source)
+            if (candles.isEmpty()) null else CachedHistory(candles, fetchedAt, source, hasVolumeSchema)
         }.getOrNull()
     }
 
     override fun write(symbol: String, history: CachedHistory) = synchronized(lock) {
         val existing = readUnlocked(symbol)
-        if (existing != null && existing.fetchedAtMillis > history.fetchedAtMillis) {
+        if (existing != null && existing.hasVolumeSchema && existing.fetchedAtMillis > history.fetchedAtMillis) {
             return@synchronized
         }
         if (!dir.exists()) dir.mkdirs()
@@ -72,9 +78,14 @@ class FilePriceCache(private val dir: File) : PriceCache {
             tmp.bufferedWriter(Charsets.UTF_8).use { w ->
                 val cleanSource = history.source.replace('|', ' ').replace('\n', ' ')
                 w.append('#').append(cleanSource).append('|')
-                    .append(history.fetchedAtMillis.toString()).append('\n')
+                    .append(history.fetchedAtMillis.toString()).append('|')
+                    .append(CACHE_SCHEMA_V2).append('\n')
                 for (c in history.candles) {
-                    w.append(c.date.toString()).append(',').append(c.close.toString()).append('\n')
+                    w.append(c.date.toString()).append(',').append(c.close.toString()).append(',')
+                    if (c.volume != null && c.volume.isFinite() && c.volume > 0.0) {
+                        w.append(c.volume.toString())
+                    }
+                    w.append('\n')
                 }
             }
             if (!tmp.renameTo(target)) {
@@ -82,6 +93,10 @@ class FilePriceCache(private val dir: File) : PriceCache {
                 tmp.delete()
             }
         }.onFailure { tmp.delete() }
+    }
+
+    companion object {
+        private const val CACHE_SCHEMA_V2 = "v2"
     }
 }
 
@@ -146,11 +161,12 @@ class RecentSymbolsStore(private val file: File, private val maxItems: Int = 8) 
 data class UserPrefs(
     val months: Int = 12,
     val targetPct: Double = 5.0,
-    val horizons: List<Int> = com.js9609.buynowodds.domain.Analyzer.DEFAULT_HORIZONS,
+    val horizons: List<Int> = Analyzer.DEFAULT_HORIZONS,
+    val indicators: Set<IndicatorType> = IndicatorType.DEFAULT_SET,
     val favorites: List<SymbolItem> = emptyList(),
 )
 
-/** 사용자의 마지막 분석 설정(기간·목표%·보유시점)과 즐겨찾기 종목을 로컬 파일에 원자적으로 저장한다. */
+/** 사용자의 마지막 분석 설정(기간·목표%·보유시점·선택 지표)과 즐겨찾기 종목을 로컬 파일에 원자적으로 저장한다. */
 class UserPrefsStore(private val file: File, private val maxFavorites: Int = 12) {
     private val lock = Any()
 
@@ -160,7 +176,8 @@ class UserPrefsStore(private val file: File, private val maxFavorites: Int = 12)
             val lines = file.readLines(Charsets.UTF_8)
             var months = 12
             var targetPct = 5.0
-            var horizons = com.js9609.buynowodds.domain.Analyzer.DEFAULT_HORIZONS
+            var horizons = Analyzer.DEFAULT_HORIZONS
+            var indicators = IndicatorType.DEFAULT_SET
             val favs = ArrayList<SymbolItem>()
             val seen = HashSet<String>()
             for (line in lines) {
@@ -172,11 +189,20 @@ class UserPrefsStore(private val file: File, private val maxFavorites: Int = 12)
                         val parsed = p.getOrNull(1).orEmpty()
                             .split(",")
                             .mapNotNull { it.trim().toIntOrNull() }
-                            .filter { it in com.js9609.buynowodds.domain.Analyzer.MIN_HORIZON_DAYS..com.js9609.buynowodds.domain.Analyzer.MAX_HORIZON_DAYS }
+                            .filter { it in Analyzer.MIN_HORIZON_DAYS..Analyzer.MAX_HORIZON_DAYS }
                             .distinct()
                             .sorted()
                             .take(4)
                         if (parsed.isNotEmpty()) horizons = parsed
+                    }
+                    "I" -> {
+                        val parsed = p.getOrNull(1).orEmpty()
+                            .split(",")
+                            .mapNotNull { token ->
+                                runCatching { IndicatorType.valueOf(token.trim()) }.getOrNull()
+                            }
+                            .toSet()
+                        if (parsed.isNotEmpty()) indicators = parsed
                     }
                     "F" -> if (p.size >= 4 && favs.size < maxFavorites) {
                         val sym = p[1].trim()
@@ -188,7 +214,13 @@ class UserPrefsStore(private val file: File, private val maxFavorites: Int = 12)
                     }
                 }
             }
-            UserPrefs(months = months, targetPct = targetPct, horizons = horizons, favorites = favs)
+            UserPrefs(
+                months = months,
+                targetPct = targetPct,
+                horizons = horizons,
+                indicators = indicators,
+                favorites = favs,
+            )
         }.getOrDefault(UserPrefs())
     }
 
@@ -199,15 +231,18 @@ class UserPrefsStore(private val file: File, private val maxFavorites: Int = 12)
             val tmp = File.createTempFile("prefs_", ".tmp", parent ?: File("."))
             try {
                 val cleanHorizons = prefs.horizons
-                    .filter { it in com.js9609.buynowodds.domain.Analyzer.MIN_HORIZON_DAYS..com.js9609.buynowodds.domain.Analyzer.MAX_HORIZON_DAYS }
+                    .filter { it in Analyzer.MIN_HORIZON_DAYS..Analyzer.MAX_HORIZON_DAYS }
                     .distinct()
                     .sorted()
                     .take(4)
-                    .ifEmpty { com.js9609.buynowodds.domain.Analyzer.DEFAULT_HORIZONS }
+                    .ifEmpty { Analyzer.DEFAULT_HORIZONS }
+                val cleanIndicators = IndicatorType.ordered(prefs.indicators)
+                    .ifEmpty { IndicatorType.ordered(IndicatorType.DEFAULT_SET) }
                 val content = buildString {
                     append("M\t").append(prefs.months).append('\n')
                     append("T\t").append(prefs.targetPct).append('\n')
                     append("H\t").append(cleanHorizons.joinToString(",")).append('\n')
+                    append("I\t").append(cleanIndicators.joinToString(",") { it.name }).append('\n')
                     for (item in prefs.favorites.take(maxFavorites)) {
                         append("F\t")
                             .append(sanitize(item.symbol)).append('\t')

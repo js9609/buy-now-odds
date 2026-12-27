@@ -15,6 +15,7 @@ import com.js9609.buynowodds.data.SymbolItem
 import com.js9609.buynowodds.data.UserPrefs
 import com.js9609.buynowodds.data.UserPrefsStore
 import com.js9609.buynowodds.domain.Analyzer
+import com.js9609.buynowodds.domain.IndicatorType
 import com.js9609.buynowodds.domain.InsufficientDataException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
@@ -67,6 +68,7 @@ class MainViewModel(
     private var userChangedMonths = false
     private var userChangedTarget = false
     private var userChangedHorizons = false
+    private var userChangedIndicators = false
     private var userChangedFavorites = false
 
     private fun cancelTokenOffMain(token: CancelToken?) {
@@ -121,6 +123,13 @@ class MainViewModel(
                                 .take(Presets.MAX_SELECTED_HORIZONS)
                             if (validHorizons.isNotEmpty() && validHorizons != next.selectedHorizons) {
                                 next = next.copy(selectedHorizons = validHorizons)
+                                configApplied = true
+                            }
+                        }
+                        if (!userChangedIndicators) {
+                            val validIndicators = loadedPrefs.indicators
+                            if (validIndicators.isNotEmpty() && validIndicators != next.selectedIndicators) {
+                                next = next.copy(selectedIndicators = validIndicators)
                                 configApplied = true
                             }
                         }
@@ -247,6 +256,7 @@ class MainViewModel(
                 errorMessage = null,
                 errorKind = null,
                 horizonHint = null,
+                indicatorHint = null,
             )
         }
         if (recentStore != null) {
@@ -512,12 +522,91 @@ class MainViewModel(
         }
     }
 
+    /** 지표 ON/OFF 토글: 최소 1개 이상 선택 유지. */
+    fun toggleIndicator(indicator: IndicatorType) {
+        val cur = _state.value
+        val exists = indicator in cur.selectedIndicators
+        if (exists) {
+            if (cur.selectedIndicators.size <= 1) {
+                _state.update { it.copy(indicatorHint = "최소 1개 지표는 선택되어 있어야 해요.") }
+                return
+            }
+            userChangedIndicators = true
+            val next = cur.selectedIndicators - indicator
+            _state.update {
+                it.copy(
+                    selectedIndicators = next,
+                    indicatorHint = null,
+                    analysis = if (it.step == Step.RESULT) it.analysis else null,
+                )
+            }
+        } else {
+            userChangedIndicators = true
+            val next = cur.selectedIndicators + indicator
+            _state.update {
+                it.copy(
+                    selectedIndicators = next,
+                    indicatorHint = null,
+                    analysis = if (it.step == Step.RESULT) it.analysis else null,
+                )
+            }
+        }
+        persistPrefs()
+        if (_state.value.step == Step.RESULT) {
+            recomputeFromHistory()
+        }
+    }
+
+    /** 거래량 데이터가 없는 종목에서 1탭으로 거래량 지표를 제외하고 즉시 재분석한다. */
+    fun disableVolumeAndRecompute() {
+        val cur = _state.value
+        userChangedIndicators = true
+        val withoutVol = (cur.selectedIndicators - IndicatorType.VOLUME)
+            .ifEmpty { IndicatorType.DEFAULT_SET }
+        _state.update {
+            it.copy(
+                selectedIndicators = withoutVol,
+                indicatorHint = null,
+                errorMessage = null,
+                errorKind = null,
+            )
+        }
+        persistPrefs()
+        if (_state.value.step == Step.RESULT) {
+            recomputeFromHistory()
+        }
+    }
+
+    /** 4개+ 지표 과다 선택 시 1탭으로 기본(이평선 + RSI) 조합으로 되돌린다. */
+    fun resetIndicatorsToDefault() {
+        userChangedIndicators = true
+        _state.update {
+            it.copy(
+                selectedIndicators = IndicatorType.DEFAULT_SET,
+                indicatorHint = null,
+                analysis = if (it.step == Step.RESULT) it.analysis else null,
+            )
+        }
+        persistPrefs()
+        if (_state.value.step == Step.RESULT) {
+            recomputeFromHistory()
+        }
+    }
+
     /** Step 2 → Step 3 */
     fun calculate() {
         val cur = _state.value
         val sym = cur.selectedSymbol ?: return
         if (!cur.canSubmitTarget) return
-        _state.update { it.copy(step = Step.RESULT, errorMessage = null, errorKind = null, horizonHint = null) }
+        _state.update {
+            it.copy(
+                step = Step.RESULT,
+                errorMessage = null,
+                errorKind = null,
+                horizonHint = null,
+                indicatorHint = null,
+            )
+        }
         if (cur.history != null && !cur.loadingHistory) {
             recomputeFromHistory()
         } else if (!cur.loadingHistory) {
@@ -536,11 +625,15 @@ class MainViewModel(
             Step.SYMBOL -> {
                 dismissCustomTargetError()
                 clearCustomHorizonInput()
-                _state.update { it.copy(step = Step.SYMBOL, enteredResultDirectly = false, horizonHint = null) }
+                _state.update {
+                    it.copy(step = Step.SYMBOL, enteredResultDirectly = false, horizonHint = null, indicatorHint = null)
+                }
             }
             Step.CONFIG -> {
                 if (_state.value.selectedSymbol == null) return
-                _state.update { it.copy(step = Step.CONFIG, enteredResultDirectly = false, horizonHint = null) }
+                _state.update {
+                    it.copy(step = Step.CONFIG, enteredResultDirectly = false, horizonHint = null, indicatorHint = null)
+                }
             }
             Step.RESULT -> calculate()
         }
@@ -552,13 +645,17 @@ class MainViewModel(
             val dest = if (_state.value.enteredResultDirectly) Step.SYMBOL else Step.CONFIG
             if (dest == Step.SYMBOL) dismissCustomTargetError()
             clearCustomHorizonInput()
-            _state.update { it.copy(step = dest, enteredResultDirectly = false, horizonHint = null) }
+            _state.update {
+                it.copy(step = dest, enteredResultDirectly = false, horizonHint = null, indicatorHint = null)
+            }
             true
         }
         Step.CONFIG -> {
             dismissCustomTargetError()
             clearCustomHorizonInput()
-            _state.update { it.copy(step = Step.SYMBOL, enteredResultDirectly = false, horizonHint = null) }
+            _state.update {
+                it.copy(step = Step.SYMBOL, enteredResultDirectly = false, horizonHint = null, indicatorHint = null)
+            }
             true
         }
         Step.SYMBOL -> false
@@ -638,10 +735,15 @@ class MainViewModel(
                 months = cur.months,
                 targetPct = cur.targetPct,
                 horizonDays = cur.selectedHorizons,
+                indicators = cur.selectedIndicators,
             )
             _state.update { it.copy(analysis = analysis, errorMessage = null, errorKind = null) }
         } catch (e: InsufficientDataException) {
-            val kind = if (e.emptyWindow) ErrorKind.EMPTY_WINDOW else ErrorKind.INSUFFICIENT_HISTORY
+            val kind = when {
+                e.missingVolume -> ErrorKind.MISSING_VOLUME
+                e.emptyWindow -> ErrorKind.EMPTY_WINDOW
+                else -> ErrorKind.INSUFFICIENT_HISTORY
+            }
             _state.update { it.copy(analysis = null, errorMessage = e.message, errorKind = kind) }
         } catch (e: Exception) {
             _state.update {
@@ -664,6 +766,7 @@ class MainViewModel(
                     months = cur.months,
                     targetPct = cur.targetPct,
                     horizons = cur.selectedHorizons,
+                    indicators = cur.selectedIndicators,
                     favorites = cur.favoriteSymbols,
                 )
                 withContext(ioDispatcher) { store.save(snapshot) }

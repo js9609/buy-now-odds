@@ -2,22 +2,98 @@ package com.js9609.buynowodds.domain
 
 import java.time.LocalDate
 
-/** 일봉 하나. close는 배당/분할 반영 종가(adjclose) 사용을 전제로 한다. */
-data class Candle(val date: LocalDate, val close: Double)
+/** 일봉 하나. close는 배당/분할 반영 종가(adjclose), volume은 일 거래량(없거나 0이면 null). */
+data class Candle(
+    val date: LocalDate,
+    val close: Double,
+    val volume: Double? = null,
+)
 
-/** 오늘의 상태: 종가 + MA 5/20/60/120 + RSI. */
+/** 사용자가 자유롭게 ON/OFF 할 수 있는 기술적 지표 목록. */
+enum class IndicatorType(
+    val shortLabel: String,
+    val displayName: String,
+    val summary: String,
+    val warmupBars: Int,
+) {
+    MA("이평선", "이동평균선 (5/20/60/120)", "종가와 이평선 배열", 120),
+    RSI("RSI", "RSI (14)", "과매수·과매도 모멘텀", 15),
+    MACD("MACD", "MACD (12, 26, 9)", "추세 전환·모멘텀", 34),
+    BOLLINGER("볼린저", "볼린저밴드 (20, ±2σ)", "최근 가격 변동폭 내 위치", 20),
+    VOLUME("거래량", "거래량 비율 (20일 평균)", "평소 대비 수급 강도", 20),
+    ;
+
+    companion object {
+        val DEFAULT_SET: Set<IndicatorType> = setOf(MA, RSI)
+        const val RECOMMENDED_MAX = 3
+
+        /** UI·저장소 일관성을 위해 항상 enum 선언 순서를 유지한다. */
+        fun ordered(set: Set<IndicatorType>): List<IndicatorType> =
+            entries.filter { it in set }
+    }
+}
+
+data class MacdState(
+    val macd: Double,
+    val signal: Double,
+    val histogram: Double,
+    val bucket: Int, // 0:상승 강화, 1:상승 둔화, 2:하락 반등, 3:하락 강화
+) {
+    val label: String get() = LABELS[bucket]
+    val looseLabel: String get() = if (histogram >= 0.0) "MACD 매수 우위" else "MACD 매도 우위"
+
+    companion object {
+        val LABELS = listOf("상승 강화", "상승 둔화", "하락 반등", "하락 강화")
+    }
+}
+
+data class BollingerState(
+    val upper: Double,
+    val middle: Double,
+    val lower: Double,
+    val percentB: Double, // (close - lower) / (upper - lower)
+    val bucket: Int,      // 0:하단 이탈(<0), 1:하단~중앙(0~0.5), 2:중앙~상단(0.5~1), 3:상단 돌파(>=1)
+) {
+    val label: String get() = LABELS[bucket]
+    val looseLabel: String get() = if (percentB < 0.5) "볼린저 밴드 하부" else "볼린저 밴드 상부"
+
+    companion object {
+        val LABELS = listOf("하단 이탈", "하단~중앙", "중앙~상단", "상단 돌파")
+    }
+}
+
+data class VolumeState(
+    val volume: Double,
+    val avg20: Double,
+    val ratio: Double, // volume / avg20
+    val bucket: Int,   // 0:거래 침체(<0.7x), 1:평균 미만(0.7~1.0x), 2:평균 이상(1.0~1.5x), 3:거래 급증(>=1.5x)
+) {
+    val label: String get() = LABELS[bucket]
+    val looseLabel: String get() = if (ratio >= 1.0) "거래량 평균 이상" else "거래량 평균 미만"
+
+    companion object {
+        val LABELS = listOf("거래 침체", "평균 미만", "평균 이상", "거래 급증")
+    }
+}
+
+/** 오늘의 지표 상태. 워밍업/데이터가 충분한 지표는 항상 채워 UI·공유에서 활용할 수 있게 한다. */
 data class MarketState(
     val close: Double,
     val ma5: Double,
     val ma20: Double,
     val ma60: Double,
     val ma120: Double,
-    val maOrder: String,      // 예: "종가>5>20>60>120"
-    val trend: String,        // 정배열 / 역배열 / 혼조
+    val maOrder: String,      // 예: "종가>5>20>60>120" (워밍업 부족 시 빈 문자열)
+    val trend: String,        // 정배열 / 역배열 / 혼조 (워밍업 부족 시 빈 문자열)
     val rsi: Double,
-    val rsiBucket: Int,       // 0:<30, 1:30-50, 2:50-70, 3:>=70
+    val rsiBucket: Int,       // 0:<30, 1:30-50, 2:50-70, 3:>=70 (-1이면 미계산)
+    val macd: MacdState? = null,
+    val bollinger: BollingerState? = null,
+    val volume: VolumeState? = null,
 ) {
-    val rsiLabel: String get() = RSI_LABELS[rsiBucket]
+    val hasMa: Boolean get() = !ma120.isNaN() && maOrder.isNotEmpty()
+    val hasRsi: Boolean get() = !rsi.isNaN() && rsiBucket in RSI_LABELS.indices
+    val rsiLabel: String get() = RSI_LABELS.getOrElse(rsiBucket) { "-" }
 
     /** (라벨, 실제값)을 내림차순으로 정렬한 이평선 사다리. */
     fun maLadder(): List<Pair<String, Double>> = listOf(
@@ -77,9 +153,11 @@ data class Analysis(
     val targetPct: Double,
     val today: MarketState,
     val horizons: List<HorizonStats>, // 거래일 오름차순 정렬, 최소 1개
+    val indicators: Set<IndicatorType> = IndicatorType.DEFAULT_SET,
 ) {
     init {
         require(horizons.isNotEmpty()) { "horizons must not be empty" }
+        require(indicators.isNotEmpty()) { "indicators must not be empty" }
     }
 
     fun statsFor(days: Int): HorizonStats? = horizons.firstOrNull { it.horizonDays == days }
@@ -90,4 +168,5 @@ data class Analysis(
 class InsufficientDataException(
     message: String,
     val emptyWindow: Boolean = false,
+    val missingVolume: Boolean = false,
 ) : Exception(message)

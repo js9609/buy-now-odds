@@ -41,14 +41,15 @@ object PriceParsers {
         val indicators = first.optJSONObject("indicators") ?: return emptyList()
         val adjArray = indicators.optJSONArray("adjclose")
             ?.optJSONObject(0)?.optJSONArray("adjclose")
-        val closeArray = indicators.optJSONArray("quote")
-            ?.optJSONObject(0)?.optJSONArray("close")
+        val quoteObj = indicators.optJSONArray("quote")?.optJSONObject(0)
+        val closeArray = quoteObj?.optJSONArray("close")
+        val volumeArray = quoteObj?.optJSONArray("volume")
         if (adjArray == null && closeArray == null) return emptyList()
 
         val hasAdjSeries = adjArray != null && (0 until adjArray.length()).any { adjArray.optPositiveDouble(it) != null }
         val lastIdx = timestamps.length() - 1
 
-        val byDate = LinkedHashMap<LocalDate, Double>(timestamps.length())
+        val byDate = LinkedHashMap<LocalDate, Candle>(timestamps.length())
         for (i in 0 until timestamps.length()) {
             if (timestamps.isNull(i)) continue
             val ts = timestamps.optLong(i, Long.MIN_VALUE)
@@ -62,11 +63,10 @@ object PriceParsers {
             } ?: continue
 
             val date = Instant.ofEpochSecond(ts).atZone(zone).toLocalDate()
-            byDate[date] = price
+            val volume = volumeArray?.optPositiveDouble(i) ?: byDate[date]?.volume
+            byDate[date] = Candle(date, price, volume)
         }
-        return byDate.entries
-            .sortedBy { it.key }
-            .map { Candle(it.key, it.value) }
+        return byDate.values.sortedBy { it.date }
     }
 
     /** Yahoo Finance 검색 응답 파싱. 주식/ETF/지수/코인만 추린다. */
@@ -186,20 +186,22 @@ object PriceParsers {
         val header = lines.first().removePrefix("\uFEFF").split(",").map { it.trim().lowercase(Locale.ROOT) }
         val dateIdx = header.indexOf("date")
         val closeIdx = header.indexOf("close")
+        val volumeIdx = header.indexOf("volume")
         if (dateIdx < 0 || closeIdx < 0) return emptyList()
 
-        val byDate = LinkedHashMap<LocalDate, Double>(lines.size)
+        val byDate = LinkedHashMap<LocalDate, Candle>(lines.size)
         for (i in 1 until lines.size) {
             val cols = lines[i].split(",")
             if (cols.size <= maxOf(dateIdx, closeIdx)) continue
             val date = runCatching { LocalDate.parse(cols[dateIdx].trim()) }.getOrNull() ?: continue
             val close = cols[closeIdx].trim().toDoubleOrNull() ?: continue
             if (!close.isFinite() || close <= 0.0) continue
-            byDate[date] = close
+            val volume = if (volumeIdx in cols.indices) {
+                cols[volumeIdx].trim().toDoubleOrNull()?.takeIf { it.isFinite() && it > 0.0 }
+            } else null
+            byDate[date] = Candle(date, close, volume)
         }
-        return byDate.entries
-            .sortedBy { it.key }
-            .map { Candle(it.key, it.value) }
+        return byDate.values.sortedBy { it.date }
     }
 
     /** 표준 티커를 Stooq 쿼리 심볼로 변환한다. */

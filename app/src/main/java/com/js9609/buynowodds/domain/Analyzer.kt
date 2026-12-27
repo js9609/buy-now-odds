@@ -9,7 +9,6 @@ object Analyzer {
     const val MAX_HORIZON_DAYS = 365
     val DEFAULT_HORIZONS = listOf(WEEK, MONTH)
     const val MIN_SAMPLES = 10
-    private const val WARMUP = 120
 
     /**
      * 오늘(마지막 캔들)과 같은 상태였던 과거 날짜를 [months]개월 구간에서 찾아
@@ -21,6 +20,7 @@ object Analyzer {
         months: Int,
         targetPct: Double,
         horizonDays: List<Int> = DEFAULT_HORIZONS,
+        indicators: Set<IndicatorType> = IndicatorType.DEFAULT_SET,
     ): Analysis {
         require(months > 0) { "months must be positive" }
         require(targetPct.isFinite()) { "targetPct must be finite" }
@@ -29,54 +29,148 @@ object Analyzer {
         require(cleanHorizons.all { it in MIN_HORIZON_DAYS..MAX_HORIZON_DAYS }) {
             "horizonDays must be in $MIN_HORIZON_DAYS..$MAX_HORIZON_DAYS"
         }
+        val activeIndicators = IndicatorType.ordered(indicators)
+        require(activeIndicators.isNotEmpty()) { "indicators must not be empty" }
 
-        // 비정상 가격 제거 → 동일 날짜 중복 제거(나중 항목 유지) → 날짜 오름차순 정렬
-        val dedup = LinkedHashMap<LocalDate, Double>(rawCandles.size)
+        // 비정상 가격 제거 → 동일 날짜 중복 제거(나중 종가 유지, 동일 날짜 유효 거래량 보존) → 날짜 오름차순 정렬
+        val dedup = LinkedHashMap<LocalDate, Candle>(rawCandles.size)
         for (c in rawCandles) {
             if (c.close.isFinite() && c.close > 0.0) {
-                dedup[c.date] = c.close
+                val cleanVol = c.volume?.takeIf { it.isFinite() && it > 0.0 } ?: dedup[c.date]?.volume
+                dedup[c.date] = Candle(c.date, c.close, cleanVol)
             }
         }
-        val candles = dedup.entries
-            .sortedBy { it.key }
-            .map { Candle(it.key, it.value) }
+        val candles = dedup.values.sortedBy { it.date }
 
-        val minRequired = WARMUP + cleanHorizons.first() + 5
+        val requiredWarmup = activeIndicators.maxOf { it.warmupBars }
+        val minRequired = requiredWarmup + cleanHorizons.first() + 5
         if (candles.size < minRequired) {
             throw InsufficientDataException("데이터가 너무 적어요 (최소 약 ${minRequired}거래일 필요, 현재 ${candles.size}일)")
         }
+
         val closes = DoubleArray(candles.size) { candles[it].close }
+        val volumes = DoubleArray(candles.size) { candles[it].volume ?: Double.NaN }
         val ma5 = Indicators.sma(closes, 5)
         val ma20 = Indicators.sma(closes, 20)
         val ma60 = Indicators.sma(closes, 60)
         val ma120 = Indicators.sma(closes, 120)
         val rsi = Indicators.rsi(closes, 14)
+        val macdSeries = Indicators.macd(closes)
+        val bbSeries = Indicators.bollinger(closes)
+        val volSeries = Indicators.volumeRatio(volumes)
 
         val last = candles.lastIndex
         val windowStart = candles[last].date.minusMonths(months.toLong())
         val target = targetPct / 100.0
 
-        fun valid(i: Int) = !ma120[i].isNaN() && !rsi[i].isNaN()
-        fun exactKey(i: Int) = Indicators.maOrder(closes[i], ma5[i], ma20[i], ma60[i], ma120[i]) + "|" + Indicators.rsiBucket(rsi[i])
-        fun looseKey(i: Int) = Indicators.trend(ma5[i], ma20[i], ma60[i], ma120[i]) + "|" + Indicators.rsiBucket(rsi[i])
+        val useMa = IndicatorType.MA in indicators
+        val useRsi = IndicatorType.RSI in indicators
+        val useMacd = IndicatorType.MACD in indicators
+        val useBb = IndicatorType.BOLLINGER in indicators
+        val useVol = IndicatorType.VOLUME in indicators
+
+        fun validWithoutVol(i: Int): Boolean {
+            if (useMa && ma120[i].isNaN()) return false
+            if (useRsi && rsi[i].isNaN()) return false
+            if (useMacd && macdSeries.histogram[i].isNaN()) return false
+            if (useBb && bbSeries.percentB[i].isNaN()) return false
+            return true
+        }
+
+        fun valid(i: Int): Boolean = validWithoutVol(i) && (!useVol || !volSeries.ratio[i].isNaN())
+
+        fun exactKey(i: Int): String = buildString {
+            var first = true
+            fun addPart(part: String) {
+                if (!first) append('|')
+                first = false
+                append(part)
+            }
+            if (useMa) addPart(Indicators.maOrder(closes[i], ma5[i], ma20[i], ma60[i], ma120[i]))
+            if (useRsi) addPart(Indicators.rsiBucket(rsi[i]).toString())
+            if (useMacd) addPart("M${Indicators.macdBucket(macdSeries.macd[i], macdSeries.histogram[i])}")
+            if (useBb) addPart("B${Indicators.bollingerBucket(bbSeries.percentB[i])}")
+            if (useVol) addPart("V${Indicators.volumeBucket(volSeries.ratio[i])}")
+        }
+
+        fun looseKey(i: Int): String = buildString {
+            var first = true
+            fun addPart(part: String) {
+                if (!first) append('|')
+                first = false
+                append(part)
+            }
+            if (useMa) addPart(Indicators.trend(ma5[i], ma20[i], ma60[i], ma120[i]))
+            if (useRsi) addPart(Indicators.rsiBucket(rsi[i]).toString())
+            if (useMacd) addPart(if (macdSeries.histogram[i] >= 0.0) "M+" else "M-")
+            if (useBb) addPart(if (bbSeries.percentB[i] < 0.5) "B-" else "B+")
+            if (useVol) addPart(if (volSeries.ratio[i] >= 1.0) "V+" else "V-")
+        }
+
         fun pctReturn(from: Int, to: Int) = (closes[to] - closes[from]) / closes[from]
 
-        if (!valid(last)) throw InsufficientDataException("지표를 계산할 데이터가 부족해요")
+        if (useVol && volSeries.ratio[last].isNaN()) {
+            throw InsufficientDataException(
+                "이 종목은 최근 거래량 데이터가 부족해 '거래량 비율' 지표를 계산할 수 없어요.",
+                missingVolume = true,
+            )
+        }
+        if (!valid(last)) throw InsufficientDataException("선택한 지표를 계산할 데이터가 부족해요.")
 
+        val todayMacd = if (!macdSeries.histogram[last].isNaN()) {
+            MacdState(
+                macd = macdSeries.macd[last],
+                signal = macdSeries.signal[last],
+                histogram = macdSeries.histogram[last],
+                bucket = Indicators.macdBucket(macdSeries.macd[last], macdSeries.histogram[last]),
+            )
+        } else null
+
+        val todayBb = if (!bbSeries.percentB[last].isNaN()) {
+            BollingerState(
+                upper = bbSeries.upper[last],
+                middle = bbSeries.middle[last],
+                lower = bbSeries.lower[last],
+                percentB = bbSeries.percentB[last],
+                bucket = Indicators.bollingerBucket(bbSeries.percentB[last]),
+            )
+        } else null
+
+        val todayVol = if (!volSeries.ratio[last].isNaN() && !volumes[last].isNaN()) {
+            VolumeState(
+                volume = volumes[last],
+                avg20 = volSeries.avg[last],
+                ratio = volSeries.ratio[last],
+                bucket = Indicators.volumeBucket(volSeries.ratio[last]),
+            )
+        } else null
+
+        val todayHasMa = !ma120[last].isNaN()
+        val todayHasRsi = !rsi[last].isNaN()
         val today = MarketState(
             close = closes[last],
             ma5 = ma5[last],
             ma20 = ma20[last],
             ma60 = ma60[last],
             ma120 = ma120[last],
-            maOrder = Indicators.maOrder(closes[last], ma5[last], ma20[last], ma60[last], ma120[last]),
-            trend = Indicators.trend(ma5[last], ma20[last], ma60[last], ma120[last]),
+            maOrder = if (todayHasMa) Indicators.maOrder(closes[last], ma5[last], ma20[last], ma60[last], ma120[last]) else "",
+            trend = if (todayHasMa) Indicators.trend(ma5[last], ma20[last], ma60[last], ma120[last]) else "",
             rsi = rsi[last],
-            rsiBucket = Indicators.rsiBucket(rsi[last]),
+            rsiBucket = if (todayHasRsi) Indicators.rsiBucket(rsi[last]) else -1,
+            macd = todayMacd,
+            bollinger = todayBb,
+            volume = todayVol,
         )
 
         val eligibleInWindow = (0 until last).filter { valid(it) && candles[it].date >= windowStart }
         if (eligibleInWindow.isEmpty()) {
+            val missingVolInWindow = useVol && (0 until last).any { validWithoutVol(it) && candles[it].date >= windowStart }
+            if (missingVolInWindow) {
+                throw InsufficientDataException(
+                    "선택한 기간에 거래량 데이터가 부족해 '거래량 비율' 지표를 계산할 수 없어요.",
+                    missingVolume = true,
+                )
+            }
             throw InsufficientDataException(
                 "선택한 기간에 분석 가능한 데이터가 없어요. 기간을 넓혀 보세요.",
                 emptyWindow = true,
@@ -152,6 +246,7 @@ object Analyzer {
             targetPct = targetPct,
             today = today,
             horizons = cleanHorizons.map(::stats),
+            indicators = activeIndicators.toSet(),
         )
     }
 }

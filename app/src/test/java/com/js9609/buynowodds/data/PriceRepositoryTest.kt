@@ -368,4 +368,76 @@ class PriceRepositoryTest {
         file.writeText("M\t12\nT\t5.0\n")
         assertEquals(listOf(5, 21), store.load().horizons)
     }
+
+    @Test fun volumeParsingCacheV2AndLegacyCacheOnlineUpgrade() {
+        val yahooWithVol = """
+            {
+              "chart": {
+                "result": [{
+                  "meta": { "exchangeTimezoneName": "America/New_York" },
+                  "timestamp": [1704205800, 1704220000, 1704292200],
+                  "indicators": {
+                    "quote": [{ "close": [185.0, 185.2, 186.0], "volume": [55000000, 0, 0] }],
+                    "adjclose": [{ "adjclose": [185.0, 185.2, 186.0] }]
+                  }
+                }]
+              }
+            }
+        """.trimIndent()
+        val parsed = PriceParsers.parseYahooChartJson(yahooWithVol)
+        // 동일 날짜 중복 스냅샷(2번째 타임스탬프 volume=0)에도 기존 유효 거래량 55,000,000 보존
+        assertEquals(2, parsed.size)
+        assertEquals(185.2, parsed[0].close, 1e-6)
+        assertEquals(55_000_000.0, parsed[0].volume!!, 1e-6)
+        assertNull(parsed[1].volume) // 0 거래량은 결측(null) 처리
+
+        val stooqParsed = PriceParsers.parseStooqCsv(sampleStooqCsv)
+        assertEquals(1000.0, stooqParsed.first().volume!!, 1e-6)
+
+        // v2 캐시 왕복 시 거래량 보존
+        val dir = tempFolder.newFolder("cache_v2")
+        val cache = FilePriceCache(dir)
+        cache.write("AAPL", CachedHistory(parsed, fetchedAtMillis = 5000L, source = "Yahoo Finance"))
+        val readBack = cache.read("AAPL")!!
+        assertTrue(readBack.hasVolumeSchema)
+        assertEquals(55_000_000.0, readBack.candles[0].volume!!, 1e-6)
+        assertNull(readBack.candles[1].volume)
+
+        // 구버전 v0.4 캐시(헤더에 |v2 없음)는 온라인 시 자동 재조회, 오프라인 시 stale 폴백 유지
+        File(dir, "OLD.csv").writeText("#Yahoo Finance|9000\n2024-01-02,100.0\n")
+        val oldRead = cache.read("OLD")!!
+        assertFalse(oldRead.hasVolumeSchema)
+        var calls = 0
+        val onlineRepo = PriceRepository(
+            http = object : HttpClient {
+                override fun get(url: String, cancelToken: CancelToken?): String {
+                    calls++
+                    return yahooWithVol
+                }
+            },
+            cache = cache,
+            nowMillis = { 9500L },
+            cacheTtlMillis = 100_000L,
+        )
+        val refreshed = onlineRepo.getHistory("OLD")
+        assertTrue(calls >= 1)
+        assertFalse(refreshed.fromCache)
+        assertEquals(55_000_000.0, refreshed.candles.first().volume!!, 1e-6)
+    }
+
+    @Test fun userPrefsStorePersistsIndicatorsAndDefaultsLegacyFile() {
+        val file = tempFolder.newFile("prefs_ind.tsv")
+        val store = UserPrefsStore(file)
+        val custom = setOf(
+            com.js9609.buynowodds.domain.IndicatorType.MACD,
+            com.js9609.buynowodds.domain.IndicatorType.BOLLINGER,
+            com.js9609.buynowodds.domain.IndicatorType.VOLUME,
+        )
+        store.save(UserPrefs(indicators = custom))
+        assertEquals(custom, store.load().indicators)
+
+        // 기존 v0.4 파일(I 줄 없음)은 기본 MA+RSI로 복원
+        file.writeText("M\t12\nT\t5.0\nH\t5,21\n")
+        assertEquals(com.js9609.buynowodds.domain.IndicatorType.DEFAULT_SET, store.load().indicators)
+    }
 }

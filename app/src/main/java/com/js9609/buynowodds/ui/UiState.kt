@@ -6,10 +6,11 @@ import com.js9609.buynowodds.data.SymbolCatalog
 import com.js9609.buynowodds.data.SymbolItem
 import com.js9609.buynowodds.domain.Analysis
 import com.js9609.buynowodds.domain.Analyzer
+import com.js9609.buynowodds.domain.IndicatorType
 
 enum class Step(val index: Int, val label: String) {
     SYMBOL(1, "종목"),
-    CONFIG(2, "기간·목표"),
+    CONFIG(2, "조건 설정"),
     RESULT(3, "결과"),
 }
 
@@ -17,6 +18,7 @@ enum class ErrorKind {
     NETWORK,
     INSUFFICIENT_HISTORY,
     EMPTY_WINDOW,
+    MISSING_VOLUME,
 }
 
 object Presets {
@@ -24,6 +26,7 @@ object Presets {
     val targets = listOf(1.0, 3.0, 5.0, 10.0, 20.0)
     // 확인할 시점(보유 기간, 거래일 기준): 3일, 1주일, 2주일, 1달, 3달, 6달, 1년
     val horizons = listOf(3, 5, 10, 21, 63, 126, 252)
+    val indicators = IndicatorType.entries
     const val MAX_SELECTED_HORIZONS = 4
     const val MIN_TARGET_PCT = -50.0
     const val MAX_TARGET_PCT = 500.0
@@ -49,6 +52,8 @@ data class UiState(
     val customHorizonInput: String = "",
     val customHorizonError: String? = null,
     val horizonHint: String? = null,
+    val selectedIndicators: Set<IndicatorType> = IndicatorType.DEFAULT_SET,
+    val indicatorHint: String? = null,
     val targetPct: Double = 5.0,
     val lastPresetTargetPct: Double = 5.0,
     val customTargetInput: String = "",
@@ -67,6 +72,9 @@ data class UiState(
 
     val canSubmitTarget: Boolean
         get() = customTargetError == null && !isCustomTargetIncomplete
+
+    val tooManyIndicators: Boolean
+        get() = selectedIndicators.size > IndicatorType.RECOMMENDED_MAX
 
     fun isFavorite(symbol: String): Boolean =
         favoriteSymbols.any { it.symbol.equals(symbol, ignoreCase = true) }

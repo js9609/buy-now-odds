@@ -80,6 +80,106 @@ def trend(m5: float, m20: float, m60: float, m120: float) -> str:
     return "혼조"
 
 
+def ema(values: List[float], period: int) -> List[float]:
+    assert period > 0
+    out = [math.nan] * len(values)
+    if len(values) < period:
+        return out
+    out[period - 1] = sum(values[:period]) / period
+    k = 2.0 / (period + 1)
+    for i in range(period, len(values)):
+        out[i] = values[i] * k + out[i - 1] * (1.0 - k)
+    return out
+
+
+def macd(values: List[float], fast: int = 12, slow: int = 26, signal: int = 9):
+    n = len(values)
+    m_line = [math.nan] * n
+    s_line = [math.nan] * n
+    hist = [math.nan] * n
+    if n < slow:
+        return m_line, s_line, hist
+    ef = ema(values, fast)
+    es = ema(values, slow)
+    m_start = slow - 1
+    for i in range(m_start, n):
+        m_line[i] = ef[i] - es[i]
+    s_start = m_start + signal - 1
+    if n <= s_start:
+        return m_line, s_line, hist
+    s_line[s_start] = sum(m_line[m_start : s_start + 1]) / signal
+    hist[s_start] = m_line[s_start] - s_line[s_start]
+    k = 2.0 / (signal + 1)
+    for i in range(s_start + 1, n):
+        s_line[i] = m_line[i] * k + s_line[i - 1] * (1.0 - k)
+        hist[i] = m_line[i] - s_line[i]
+    return m_line, s_line, hist
+
+
+def macd_bucket(m: float, h: float) -> int:
+    if m >= 0.0 and h >= 0.0:
+        return 0
+    if m >= 0.0:
+        return 1
+    if h >= 0.0:
+        return 2
+    return 3
+
+
+def bollinger(values: List[float], period: int = 20, mult: float = 2.0):
+    n = len(values)
+    mid = sma(values, period)
+    upper = [math.nan] * n
+    lower = [math.nan] * n
+    pct_b = [math.nan] * n
+    for i in range(period - 1, n):
+        m = mid[i]
+        sd = math.sqrt(sum((values[j] - m) ** 2 for j in range(i - period + 1, i + 1)) / period)
+        u = m + mult * sd
+        l = m - mult * sd
+        upper[i], lower[i] = u, l
+        band = u - l
+        eps = max(1e-15, abs(m) * 1e-10)
+        pct_b[i] = 0.5 if band <= eps else (values[i] - l) / band
+    return upper, mid, lower, pct_b
+
+
+def bollinger_bucket(pb: float) -> int:
+    if pb < 0.0:
+        return 0
+    if pb < 0.5:
+        return 1
+    if pb < 1.0:
+        return 2
+    return 3
+
+
+def volume_ratio(volumes: List[float], period: int = 20, min_valid: int = 15):
+    n = len(volumes)
+    avg = [math.nan] * n
+    ratio = [math.nan] * n
+    for i in range(period - 1, n):
+        cur = volumes[i]
+        if not math.isfinite(cur) or cur <= 0.0:
+            continue
+        vals = [volumes[j] for j in range(i - period + 1, i + 1) if math.isfinite(volumes[j]) and volumes[j] > 0.0]
+        if len(vals) >= min_valid:
+            a = sum(vals) / len(vals)
+            avg[i] = a
+            ratio[i] = cur / a
+    return avg, ratio
+
+
+def volume_bucket(r: float) -> int:
+    if r < 0.7:
+        return 0
+    if r < 1.0:
+        return 1
+    if r < 1.5:
+        return 2
+    return 3
+
+
 def subtract_months(d: dt.date, months: int) -> dt.date:
     y = d.year
     m = d.month - months
@@ -90,41 +190,91 @@ def subtract_months(d: dt.date, months: int) -> dt.date:
     return dt.date(y, m, min(d.day, max_day))
 
 
+WARMUP_MAP = {"MA": 120, "RSI": 15, "MACD": 34, "BOLLINGER": 20, "VOLUME": 20}
+
+
 def analyze(
-    raw_candles: List[Tuple[dt.date, float]],
+    raw_candles: List[Tuple],
     months: int,
     target_pct: float,
     horizon_days: Tuple[int, ...] = (WEEK, MONTH),
+    indicators: Tuple[str, ...] = ("MA", "RSI"),
 ) -> dict:
     assert months > 0 and math.isfinite(target_pct)
     clean_horizons = sorted(set(horizon_days))
     assert clean_horizons and all(1 <= h <= 365 for h in clean_horizons)
-    dedup: Dict[dt.date, float] = {}
-    for d, c in raw_candles:
+    ind_set = set(indicators)
+    assert ind_set
+    dedup: Dict[dt.date, Tuple[float, float]] = {}
+    for row in raw_candles:
+        d, c = row[0], row[1]
+        prev_v = dedup[d][1] if d in dedup else math.nan
+        v = row[2] if len(row) > 2 and row[2] is not None and math.isfinite(row[2]) and row[2] > 0.0 else prev_v
         if math.isfinite(c) and c > 0.0:
-            dedup[d] = c
+            dedup[d] = (c, v)
     candles = sorted(dedup.items(), key=lambda kv: kv[0])
-    if len(candles) < WARMUP + clean_horizons[0] + 5:
+    warmup = max(WARMUP_MAP[k] for k in ind_set)
+    if len(candles) < warmup + clean_horizons[0] + 5:
         raise ValueError("insufficient data")
 
-    closes = [c for _, c in candles]
+    closes = [kv[1][0] for kv in candles]
+    vols = [kv[1][1] for kv in candles]
     ma5 = sma(closes, 5)
     ma20 = sma(closes, 20)
     ma60 = sma(closes, 60)
     ma120 = sma(closes, 120)
     r = rsi(closes, 14)
+    m_line, s_line, m_hist = macd(closes)
+    _, _, _, bb_pb = bollinger(closes)
+    _, vol_r = volume_ratio(vols)
+
     last = len(candles) - 1
     win_start = subtract_months(candles[last][0], months)
     target = target_pct / 100.0
 
     def valid(i: int) -> bool:
-        return not math.isnan(ma120[i]) and not math.isnan(r[i])
+        if "MA" in ind_set and math.isnan(ma120[i]):
+            return False
+        if "RSI" in ind_set and math.isnan(r[i]):
+            return False
+        if "MACD" in ind_set and math.isnan(m_hist[i]):
+            return False
+        if "BOLLINGER" in ind_set and math.isnan(bb_pb[i]):
+            return False
+        if "VOLUME" in ind_set and math.isnan(vol_r[i]):
+            return False
+        return True
+
+    if not valid(last):
+        raise ValueError("insufficient indicator data on latest bar")
 
     def exact_k(i: int) -> str:
-        return f"{ma_order(closes[i], ma5[i], ma20[i], ma60[i], ma120[i])}|{rsi_bucket(r[i])}"
+        parts = []
+        if "MA" in ind_set:
+            parts.append(ma_order(closes[i], ma5[i], ma20[i], ma60[i], ma120[i]))
+        if "RSI" in ind_set:
+            parts.append(str(rsi_bucket(r[i])))
+        if "MACD" in ind_set:
+            parts.append(f"M{macd_bucket(m_line[i], m_hist[i])}")
+        if "BOLLINGER" in ind_set:
+            parts.append(f"B{bollinger_bucket(bb_pb[i])}")
+        if "VOLUME" in ind_set:
+            parts.append(f"V{volume_bucket(vol_r[i])}")
+        return "|".join(parts)
 
     def loose_k(i: int) -> str:
-        return f"{trend(ma5[i], ma20[i], ma60[i], ma120[i])}|{rsi_bucket(r[i])}"
+        parts = []
+        if "MA" in ind_set:
+            parts.append(trend(ma5[i], ma20[i], ma60[i], ma120[i]))
+        if "RSI" in ind_set:
+            parts.append(str(rsi_bucket(r[i])))
+        if "MACD" in ind_set:
+            parts.append("M+" if m_hist[i] >= 0.0 else "M-")
+        if "BOLLINGER" in ind_set:
+            parts.append("B-" if bb_pb[i] < 0.5 else "B+")
+        if "VOLUME" in ind_set:
+            parts.append("V+" if vol_r[i] >= 1.0 else "V-")
+        return "|".join(parts)
 
     def pct_ret(a: int, b: int) -> float:
         return (closes[b] - closes[a]) / closes[a]
@@ -172,21 +322,27 @@ def analyze(
     horizons_out = {h: stats(h) for h in clean_horizons}
     return {
         "rsi": r[last],
-        "ma_order": ma_order(closes[last], ma5[last], ma20[last], ma60[last], ma120[last]),
+        "ma_order": ma_order(closes[last], ma5[last], ma20[last], ma60[last], ma120[last]) if not math.isnan(ma120[last]) else "",
+        "macd": (m_line[last], s_line[last], m_hist[last]),
+        "bb_percent_b": bb_pb[last],
+        "vol_ratio": vol_r[last],
         "horizons": horizons_out,
     }
 
 
-def _demo_vector() -> List[Tuple[dt.date, float]]:
+def _demo_vector() -> List[Tuple[dt.date, float, float]]:
     start = dt.date(2022, 1, 1)
     out = []
     price = 100.0
     for i in range(500):
         step = math.sin(i * 0.13) * 1.8 + math.cos(i * 0.047) * 1.1 + 0.06
         price = max(10.0, price + step)
-        out.append((start + dt.timedelta(days=i), round(price, 4)))
+        vol = round(1_000_000.0 * (1.0 + 0.65 * math.sin(i * 0.27) + 0.35 * math.cos(i * 0.11)), 2)
+        out.append((start + dt.timedelta(days=i), round(price, 4), vol))
     return out
 
 
 if __name__ == "__main__":
-    print(analyze(_demo_vector(), months=12, target_pct=3.0, horizon_days=(5, 21, 63)))
+    vec = _demo_vector()
+    print("MA+RSI:", analyze(vec, months=12, target_pct=3.0, horizon_days=(5, 21, 63), indicators=("MA", "RSI")))
+    print("MACD+BB+VOL:", analyze(vec, months=12, target_pct=3.0, horizon_days=(5, 21), indicators=("MACD", "BOLLINGER", "VOLUME")))

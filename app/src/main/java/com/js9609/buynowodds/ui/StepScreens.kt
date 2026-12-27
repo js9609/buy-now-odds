@@ -90,10 +90,14 @@ import com.js9609.buynowodds.data.Market
 import com.js9609.buynowodds.data.SymbolCatalog
 import com.js9609.buynowodds.data.SymbolItem
 import com.js9609.buynowodds.domain.Analysis
+import com.js9609.buynowodds.domain.BollingerState
 import com.js9609.buynowodds.domain.HorizonStats
+import com.js9609.buynowodds.domain.IndicatorType
+import com.js9609.buynowodds.domain.MacdState
 import com.js9609.buynowodds.domain.MarketState
 import com.js9609.buynowodds.domain.MatchMode
 import com.js9609.buynowodds.domain.SampleDay
+import com.js9609.buynowodds.domain.VolumeState
 import com.js9609.buynowodds.ui.ResultFormatters.EDGE_THRESHOLD_PP
 import com.js9609.buynowodds.ui.ResultFormatters.buildShareText
 import com.js9609.buynowodds.ui.ResultFormatters.buildTakeawaySentence
@@ -101,14 +105,18 @@ import com.js9609.buynowodds.ui.ResultFormatters.formatEdgePp
 import com.js9609.buynowodds.ui.ResultFormatters.formatHorizonListShort
 import com.js9609.buynowodds.ui.ResultFormatters.formatHorizonShort
 import com.js9609.buynowodds.ui.ResultFormatters.formatHorizonTitle
+import com.js9609.buynowodds.ui.ResultFormatters.formatIndicatorListShort
+import com.js9609.buynowodds.ui.ResultFormatters.formatLooseCriteria
 import com.js9609.buynowodds.ui.ResultFormatters.formatMonths
 import com.js9609.buynowodds.ui.ResultFormatters.formatMonthsShort
 import com.js9609.buynowodds.ui.ResultFormatters.formatNum
 import com.js9609.buynowodds.ui.ResultFormatters.formatPct0
 import com.js9609.buynowodds.ui.ResultFormatters.formatPct1
 import com.js9609.buynowodds.ui.ResultFormatters.formatPrice
+import com.js9609.buynowodds.ui.ResultFormatters.formatSignedNumber
 import com.js9609.buynowodds.ui.ResultFormatters.formatSignedPct
 import com.js9609.buynowodds.ui.ResultFormatters.formatTargetPct
+import com.js9609.buynowodds.ui.ResultFormatters.formatVolumeCompact
 import java.net.URLEncoder
 import java.util.Locale
 import kotlin.math.abs
@@ -296,8 +304,11 @@ private fun SymbolSelectScreen(state: UiState, vm: MainViewModel) {
             if (state.favoriteSymbols.isNotEmpty() && state.query.isBlank()) {
                 item(key = "favorites_section") {
                     Column(modifier = Modifier.padding(bottom = 6.dp)) {
+                        val indSuffix = if (state.selectedIndicators != IndicatorType.DEFAULT_SET) {
+                            " · ${formatIndicatorListShort(state.selectedIndicators)}"
+                        } else ""
                         Text(
-                            text = "★ 즐겨찾기 · 1탭 바로 결과 (${formatMonthsShort(state.months)} · ${formatHorizonListShort(state.selectedHorizons)} · ${formatTargetPct(state.targetPct)})",
+                            text = "★ 즐겨찾기 · 1탭 바로 결과 (${formatMonthsShort(state.months)} · ${formatHorizonListShort(state.selectedHorizons)} · ${formatTargetPct(state.targetPct)}$indSuffix)",
                             style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.primary,
                             fontWeight = FontWeight.SemiBold,
@@ -851,6 +862,75 @@ private fun ConfigScreen(state: UiState, vm: MainViewModel) {
                     },
                 )
             }
+
+            // 사용할 기술적 지표 선택 (기본: 이평선 + RSI, 자유 ON/OFF)
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                val oddsColors = LocalOddsColors.current
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "어떤 지표로 비슷한 날을 찾을까요?",
+                        modifier = Modifier.weight(1f),
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    if (state.tooManyIndicators) {
+                        Surface(
+                            shape = RoundedCornerShape(6.dp),
+                            color = oddsColors.warningContainer,
+                        ) {
+                            Text(
+                                text = "${state.selectedIndicators.size}개 · 권장 초과",
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = oddsColors.warning,
+                            )
+                        }
+                    }
+                }
+                Text(
+                    text = "기본은 이평선 + RSI예요. 원하는 지표를 자유롭게 켜고 끌 수 있어요 (1~${IndicatorType.RECOMMENDED_MAX}개 권장).",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                if (state.tooManyIndicators) {
+                    InfoBanner(
+                        text = "지표를 ${state.selectedIndicators.size}개 동시에 켜면 조건이 까다로워 과거 비슷한 날이 거의 없을 수 있어요 (1~${IndicatorType.RECOMMENDED_MAX}개 권장).",
+                        containerColor = oddsColors.warningContainer,
+                        contentColor = oddsColors.warning,
+                        actionLabel = "기본(이평선·RSI)으로",
+                        onAction = vm::resetIndicatorsToDefault,
+                    )
+                }
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Presets.indicators.forEach { ind ->
+                        FilterChip(
+                            selected = ind in state.selectedIndicators,
+                            onClick = { vm.toggleIndicator(ind) },
+                            label = { Text(ind.shortLabel) },
+                        )
+                    }
+                }
+                state.indicatorHint?.let { hint ->
+                    Text(
+                        text = hint,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                }
+                Text(
+                    text = Presets.indicators.joinToString(" · ") { "${it.shortLabel}(${it.summary})" },
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
         }
 
         Surface(tonalElevation = 3.dp, shadowElevation = 4.dp) {
@@ -878,8 +958,11 @@ private fun ConfigScreen(state: UiState, vm: MainViewModel) {
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.Bold,
                         )
+                        val indText = if (state.selectedIndicators != IndicatorType.DEFAULT_SET) {
+                            " · ${formatIndicatorListShort(state.selectedIndicators)}"
+                        } else ""
                         Text(
-                            text = "${formatMonthsShort(state.months)} · ${formatHorizonListShort(state.selectedHorizons)} 뒤 · 목표 ${formatTargetPct(state.targetPct)}",
+                            text = "${formatMonthsShort(state.months)} · ${formatHorizonListShort(state.selectedHorizons)} 뒤 · 목표 ${formatTargetPct(state.targetPct)}$indText",
                             style = MaterialTheme.typography.labelSmall,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
@@ -998,6 +1081,7 @@ private fun ResultScreen(state: UiState, vm: MainViewModel) {
     val monthListState = rememberLazyListState()
     val targetListState = rememberLazyListState()
     val horizonListState = rememberLazyListState()
+    val indicatorListState = rememberLazyListState()
 
     LaunchedEffect(state.months) {
         val idx = Presets.months.indexOf(state.months)
@@ -1023,6 +1107,13 @@ private fun ResultScreen(state: UiState, vm: MainViewModel) {
         }
         if (idx >= 0 && horizonListState.layoutInfo.visibleItemsInfo.none { it.index == idx }) {
             horizonListState.animateScrollToItem(idx)
+        }
+    }
+    LaunchedEffect(state.selectedIndicators) {
+        val lastInd = IndicatorType.ordered(state.selectedIndicators).lastOrNull() ?: return@LaunchedEffect
+        val idx = Presets.indicators.indexOf(lastInd)
+        if (idx >= 0 && indicatorListState.layoutInfo.visibleItemsInfo.none { it.index == idx }) {
+            indicatorListState.animateScrollToItem(idx)
         }
     }
     LaunchedEffect(showCustomTarget) {
@@ -1109,131 +1200,175 @@ private fun ResultScreen(state: UiState, vm: MainViewModel) {
             LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
         }
 
-        // 1) 과거 분석 기간 칩 (단일 선택)
-        LabeledChipRow(label = "과거") {
-            LazyRow(
-                state = monthListState,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                itemsIndexed(Presets.months) { _, m ->
-                    FilterChip(
-                        selected = state.months == m,
-                        onClick = { vm.selectMonths(m) },
-                        label = { Text(formatMonthsShort(m)) },
-                    )
+        // M3 FilterChip 자체 상하 터치 패딩(8dp)을 활용해 4개 조건 칩 행을 밀도 있게 묶어 히어로 카드를 첫 화면에 노출
+        Column(verticalArrangement = Arrangement.spacedBy(0.dp)) {
+            // 1) 과거 분석 기간 칩 (단일 선택)
+            LabeledChipRow(label = "과거") {
+                LazyRow(
+                    state = monthListState,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    itemsIndexed(Presets.months) { _, m ->
+                        FilterChip(
+                            selected = state.months == m,
+                            onClick = { vm.selectMonths(m) },
+                            label = { Text(formatMonthsShort(m)) },
+                        )
+                    }
                 }
             }
-        }
 
-        // 2) 목표 수익률% 칩 (단일 선택)
-        LabeledChipRow(label = "목표") {
-            LazyRow(
-                state = targetListState,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                items(Presets.targets) { t ->
-                    val selected = state.customTargetInput.isEmpty() && abs(state.targetPct - t) < 1e-6
-                    FilterChip(
-                        selected = selected,
-                        onClick = {
+            // 2) 목표 수익률% 칩 (단일 선택)
+            LabeledChipRow(label = "목표") {
+                LazyRow(
+                    state = targetListState,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    items(Presets.targets) { t ->
+                        val selected = state.customTargetInput.isEmpty() && abs(state.targetPct - t) < 1e-6
+                        FilterChip(
+                            selected = selected,
+                            onClick = {
+                                showCustomTarget = false
+                                keyboard?.hide()
+                                focusManager.clearFocus()
+                                vm.selectTargetPreset(t)
+                            },
+                            label = { Text("+${formatNum(t)}%") },
+                        )
+                    }
+                    item(key = "custom_target_chip") {
+                        FilterChip(
+                            selected = showCustomTarget || hasCustomActive,
+                            onClick = {
+                                if (showCustomTarget) {
+                                    showCustomTarget = false
+                                    keyboard?.hide()
+                                    focusManager.clearFocus()
+                                    vm.dismissCustomTargetError()
+                                } else {
+                                    showCustomHorizon = false
+                                    showCustomTarget = true
+                                }
+                            },
+                            label = {
+                                Text(
+                                    if (hasCustomActive) "직접 (${formatTargetPct(state.targetPct)})" else "직접",
+                                )
+                            },
+                        )
+                    }
+                }
+            }
+
+            if (showCustomTarget) {
+                CustomTargetTextField(
+                    value = state.customTargetInput,
+                    error = state.customTargetError,
+                    incomplete = state.isCustomTargetIncomplete,
+                    onValueChange = vm::onCustomTargetChange,
+                    onToggleSign = vm::toggleCustomTargetSign,
+                    onDone = {
+                        keyboard?.hide()
+                        focusManager.clearFocus()
+                        if (state.canSubmitTarget) {
                             showCustomTarget = false
+                        } else {
+                            vm.dismissCustomTargetError()
+                        }
+                    },
+                    modifier = Modifier.focusRequester(customFocusRequester).padding(vertical = 4.dp),
+                    showApplyButton = true,
+                    canApply = state.canSubmitTarget,
+                )
+            }
+
+            // 3) 확인할 시점(보유 기간) 칩 (복수 선택 1~4개)
+            LabeledChipRow(label = "보유") {
+                LazyRow(
+                    state = horizonListState,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    items(Presets.horizons, key = { "h_$it" }) { days ->
+                        FilterChip(
+                            selected = days in state.selectedHorizons,
+                            onClick = { vm.toggleHorizon(days) },
+                            label = { Text("${formatHorizonShort(days)} 뒤") },
+                        )
+                    }
+                    items(customSelectedHorizons, key = { "ch_$it" }) { days ->
+                        FilterChip(
+                            selected = true,
+                            onClick = { vm.toggleHorizon(days) },
+                            label = { Text("${days}거래일 ✕") },
+                        )
+                    }
+                    item(key = "custom_horizon_chip") {
+                        FilterChip(
+                            selected = showCustomHorizon,
+                            onClick = {
+                                if (showCustomHorizon) {
+                                    showCustomHorizon = false
+                                    keyboard?.hide()
+                                    focusManager.clearFocus()
+                                    vm.clearCustomHorizonInput()
+                                } else {
+                                    showCustomTarget = false
+                                    showCustomHorizon = true
+                                }
+                            },
+                            label = { Text("+ 시점") },
+                        )
+                    }
+                }
+            }
+
+            state.horizonHint?.let { hint ->
+                Text(
+                    text = hint,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+            }
+
+            if (showCustomHorizon) {
+                CustomHorizonTextField(
+                    value = state.customHorizonInput,
+                    error = state.customHorizonError,
+                    onValueChange = vm::onCustomHorizonChange,
+                    onAdd = {
+                        if (vm.addCustomHorizon()) {
                             keyboard?.hide()
                             focusManager.clearFocus()
-                            vm.selectTargetPreset(t)
-                        },
-                        label = { Text("+${formatNum(t)}%") },
-                    )
-                }
-                item(key = "custom_target_chip") {
-                    FilterChip(
-                        selected = showCustomTarget || hasCustomActive,
-                        onClick = {
-                            if (showCustomTarget) {
-                                showCustomTarget = false
-                                keyboard?.hide()
-                                focusManager.clearFocus()
-                                vm.dismissCustomTargetError()
-                            } else {
-                                showCustomHorizon = false
-                                showCustomTarget = true
-                            }
-                        },
-                        label = {
-                            Text(
-                                if (hasCustomActive) "직접 (${formatTargetPct(state.targetPct)})" else "직접",
-                            )
-                        },
-                    )
-                }
+                            showCustomHorizon = false
+                        }
+                    },
+                    modifier = Modifier.focusRequester(customHorizonFocus).padding(vertical = 4.dp),
+                )
             }
-        }
 
-        if (showCustomTarget) {
-            CustomTargetTextField(
-                value = state.customTargetInput,
-                error = state.customTargetError,
-                incomplete = state.isCustomTargetIncomplete,
-                onValueChange = vm::onCustomTargetChange,
-                onToggleSign = vm::toggleCustomTargetSign,
-                onDone = {
-                    keyboard?.hide()
-                    focusManager.clearFocus()
-                    if (state.canSubmitTarget) {
-                        showCustomTarget = false
-                    } else {
-                        vm.dismissCustomTargetError()
+            // 4) 사용할 기술적 지표 칩 (복수 선택, 최소 1개)
+            LabeledChipRow(label = "지표") {
+                LazyRow(
+                    state = indicatorListState,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    items(Presets.indicators, key = { "ind_${it.name}" }) { ind ->
+                        FilterChip(
+                            selected = ind in state.selectedIndicators,
+                            onClick = { vm.toggleIndicator(ind) },
+                            label = { Text(ind.shortLabel) },
+                        )
                     }
-                },
-                modifier = Modifier.focusRequester(customFocusRequester),
-                showApplyButton = true,
-                canApply = state.canSubmitTarget,
-            )
-        }
-
-        // 3) 확인할 시점(보유 기간) 칩 (복수 선택 1~4개)
-        LabeledChipRow(label = "보유") {
-            LazyRow(
-                state = horizonListState,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                items(Presets.horizons, key = { "h_$it" }) { days ->
-                    FilterChip(
-                        selected = days in state.selectedHorizons,
-                        onClick = { vm.toggleHorizon(days) },
-                        label = { Text("${formatHorizonShort(days)} 뒤") },
-                    )
-                }
-                items(customSelectedHorizons, key = { "ch_$it" }) { days ->
-                    FilterChip(
-                        selected = true,
-                        onClick = { vm.toggleHorizon(days) },
-                        label = { Text("${days}거래일 ✕") },
-                    )
-                }
-                item(key = "custom_horizon_chip") {
-                    FilterChip(
-                        selected = showCustomHorizon,
-                        onClick = {
-                            if (showCustomHorizon) {
-                                showCustomHorizon = false
-                                keyboard?.hide()
-                                focusManager.clearFocus()
-                                vm.clearCustomHorizonInput()
-                            } else {
-                                showCustomTarget = false
-                                showCustomHorizon = true
-                            }
-                        },
-                        label = { Text("+ 시점") },
-                    )
                 }
             }
         }
 
-        state.horizonHint?.let { hint ->
+        state.indicatorHint?.let { hint ->
             Text(
                 text = hint,
                 style = MaterialTheme.typography.labelSmall,
@@ -1241,19 +1376,14 @@ private fun ResultScreen(state: UiState, vm: MainViewModel) {
             )
         }
 
-        if (showCustomHorizon) {
-            CustomHorizonTextField(
-                value = state.customHorizonInput,
-                error = state.customHorizonError,
-                onValueChange = vm::onCustomHorizonChange,
-                onAdd = {
-                    if (vm.addCustomHorizon()) {
-                        keyboard?.hide()
-                        focusManager.clearFocus()
-                        showCustomHorizon = false
-                    }
-                },
-                modifier = Modifier.focusRequester(customHorizonFocus),
+        if (state.tooManyIndicators) {
+            val oddsColors = LocalOddsColors.current
+            InfoBanner(
+                text = "지표 ${state.selectedIndicators.size}개 동시 적용 중 — 조건이 까다로워 표본이 크게 줄 수 있어요 (1~${IndicatorType.RECOMMENDED_MAX}개 권장).",
+                containerColor = oddsColors.warningContainer,
+                contentColor = oddsColors.warning,
+                actionLabel = "기본(이평선·RSI)으로",
+                onAction = vm::resetIndicatorsToDefault,
             )
         }
 
@@ -1277,8 +1407,10 @@ private fun ResultScreen(state: UiState, vm: MainViewModel) {
                     message = state.errorMessage,
                     kind = state.errorKind ?: ErrorKind.NETWORK,
                     nextWiderMonths = nextMonths,
+                    isVolumeOnly = state.selectedIndicators == setOf(IndicatorType.VOLUME),
                     onRetry = vm::refresh,
                     onWidenPeriod = { nextMonths?.let(vm::selectMonths) },
+                    onDisableVolume = vm::disableVolumeAndRecompute,
                     onChangeSymbol = { vm.goToStep(Step.SYMBOL) },
                 )
             }
@@ -1307,6 +1439,8 @@ private fun AnalysisContent(
     onWidenPeriod: () -> Unit,
 ) {
     val oddsColors = LocalOddsColors.current
+    val looseMessage = remember(analysis) { formatLooseCriteria(analysis) }
+    val tooManyIndicators = analysis.indicators.size > IndicatorType.RECOMMENDED_MAX
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
         if (fetch?.stale == true) {
             InfoBanner(
@@ -1339,7 +1473,8 @@ private fun AnalysisContent(
                 market = symbol.market,
                 targetPct = analysis.targetPct,
                 stats = stats,
-                today = analysis.today,
+                looseMessage = looseMessage,
+                tooManyIndicators = tooManyIndicators,
                 nextWiderMonths = nextWiderMonths,
                 onWidenPeriod = onWidenPeriod,
             )
@@ -1371,7 +1506,13 @@ private fun LabeledChipRow(label: String, content: @Composable () -> Unit) {
 @Composable
 private fun HeroOddsSummaryCard(analysis: Analysis) {
     val canWiden = Presets.nextWiderMonths(analysis.months) != null
+    val tooManyIndicators = analysis.indicators.size > IndicatorType.RECOMMENDED_MAX
     val rows = remember(analysis.horizons) { analysis.horizons.chunked(2) }
+    val subtitle = if (analysis.indicators == IndicatorType.DEFAULT_SET) {
+        "최근 ${formatMonthsShort(analysis.months)} 기준"
+    } else {
+        "최근 ${formatMonthsShort(analysis.months)} · ${formatIndicatorListShort(analysis.indicators)}"
+    }
     Card(
         modifier = Modifier.fillMaxWidth(),
         elevation = CardDefaults.cardElevation(defaultElevation = 2.dp),
@@ -1388,10 +1529,13 @@ private fun HeroOddsSummaryCard(analysis: Analysis) {
                     fontWeight = FontWeight.Bold,
                     color = MaterialTheme.colorScheme.primary,
                 )
+                Spacer(Modifier.width(8.dp))
                 Text(
-                    text = "최근 ${formatMonthsShort(analysis.months)} 기준",
+                    text = subtitle,
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
             rows.forEachIndexed { rowIdx, pair ->
@@ -1404,6 +1548,7 @@ private fun HeroOddsSummaryCard(analysis: Analysis) {
                         label = "${formatHorizonShort(pair[0].horizonDays)} 뒤",
                         stats = pair[0],
                         canWiden = canWiden,
+                        tooManyIndicators = tooManyIndicators,
                         modifier = Modifier.weight(1f),
                     )
                     if (pair.size > 1) {
@@ -1416,6 +1561,7 @@ private fun HeroOddsSummaryCard(analysis: Analysis) {
                             label = "${formatHorizonShort(pair[1].horizonDays)} 뒤",
                             stats = pair[1],
                             canWiden = canWiden,
+                            tooManyIndicators = tooManyIndicators,
                             modifier = Modifier.weight(1f),
                         )
                     }
@@ -1430,6 +1576,7 @@ private fun HeroHorizonColumn(
     label: String,
     stats: HorizonStats,
     canWiden: Boolean,
+    tooManyIndicators: Boolean,
     modifier: Modifier = Modifier,
 ) {
     val oddsColors = LocalOddsColors.current
@@ -1451,8 +1598,9 @@ private fun HeroHorizonColumn(
             )
             Text(
                 text = when {
+                    stats.baselineN == 0 && !canWiden -> "데이터 기간 부족"
+                    tooManyIndicators && !canWiden -> "지표를 줄여 보세요"
                     canWiden -> "기간을 넓혀 보세요"
-                    stats.baselineN == 0 -> "데이터 기간 부족"
                     else -> "비슷한 과거 날 없음"
                 },
                 style = MaterialTheme.typography.labelSmall,
@@ -1503,7 +1651,8 @@ private fun HorizonCard(
     market: Market,
     targetPct: Double,
     stats: HorizonStats,
-    today: MarketState,
+    looseMessage: String,
+    tooManyIndicators: Boolean,
     nextWiderMonths: Int?,
     onWidenPeriod: () -> Unit,
 ) {
@@ -1542,10 +1691,13 @@ private fun HorizonCard(
 
             if (stats.n == 0) {
                 Text(
-                    text = if (stats.baselineN == 0) {
-                        "선택한 기간이 짧아 ${stats.horizonDays}거래일 뒤 결과를 잴 수 있는 날이 없어요."
-                    } else {
-                        "선택한 기간에 오늘과 비슷한 과거 날이 없었어요."
+                    text = when {
+                        stats.baselineN == 0 ->
+                            "선택한 기간이 짧아 ${stats.horizonDays}거래일 뒤 결과를 잴 수 있는 날이 없어요."
+                        tooManyIndicators ->
+                            "선택한 기간에 모든 지표 조건이 겹치는 과거 날이 없었어요. 상단 지표 수를 줄이거나 기간을 넓혀 보세요."
+                        else ->
+                            "선택한 기간에 오늘과 비슷한 과거 날이 없었어요."
                     },
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -1591,7 +1743,7 @@ private fun HorizonCard(
 
             if (stats.mode == MatchMode.LOOSE) {
                 InfoBanner(
-                    text = "정확한 이평선 순서 표본이 적어, 큰 흐름(${today.trend}) + ${today.rsiLabel} 기준으로 넓혀 찾았어요.",
+                    text = looseMessage,
                     containerColor = MaterialTheme.colorScheme.secondaryContainer,
                     contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
                 )
@@ -1875,6 +2027,7 @@ private fun MiniMetric(label: String, value: String, modifier: Modifier = Modifi
 @Composable
 private fun TodayStateCard(symbol: SymbolItem, analysis: Analysis, fetch: FetchResult?) {
     val today: MarketState = analysis.today
+    val active = remember(analysis.indicators) { IndicatorType.ordered(analysis.indicators) }
     Card(
         modifier = Modifier.fillMaxWidth(),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)),
@@ -1900,99 +2053,33 @@ private fun TodayStateCard(symbol: SymbolItem, analysis: Analysis, fetch: FetchR
                 )
             }
 
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text(
-                    text = "이평선 배열: ${today.trend}",
-                    style = MaterialTheme.typography.bodyMedium,
-                    fontWeight = FontWeight.SemiBold,
-                )
-                Row(
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 2.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        text = "지표",
-                        modifier = Modifier.weight(1f),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    Text(
-                        text = "가격",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    Spacer(Modifier.width(10.dp))
-                    Text(
-                        text = "현재가 대비",
-                        modifier = Modifier.widthIn(min = 64.dp),
-                        textAlign = TextAlign.End,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-                today.maLadder().forEach { (rawLabel, value) ->
-                    val isClose = rawLabel == "종가"
-                    val friendlyLabel = when (rawLabel) {
-                        "종가" -> "현재 종가"
-                        "MA5" -> "5일선 (MA5)"
-                        "MA20" -> "20일선 (MA20)"
-                        "MA60" -> "60일선 (MA60)"
-                        "MA120" -> "120일선 (MA120)"
-                        else -> rawLabel
+            Text(
+                text = "적용 지표: ${formatIndicatorListShort(analysis.indicators)}",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.primary,
+                fontWeight = FontWeight.SemiBold,
+            )
+
+            active.forEachIndexed { idx, ind ->
+                if (idx > 0) HorizontalDivider()
+                when (ind) {
+                    IndicatorType.MA -> if (today.hasMa) {
+                        MaLadderSection(today = today, market = symbol.market)
                     }
-                    val gapPct = if (today.close > 0.0) (value - today.close) / today.close * 100.0 else 0.0
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(6.dp))
-                            .background(
-                                if (isClose) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f)
-                                else Color.Transparent,
+                    IndicatorType.RSI -> if (today.hasRsi) {
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text(
+                                text = "RSI(14): ${String.format(Locale.US, "%.1f", today.rsi)} · ${today.rsiLabel}",
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.SemiBold,
                             )
-                            .padding(horizontal = 8.dp, vertical = 5.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text(
-                            text = friendlyLabel,
-                            modifier = Modifier.weight(1f),
-                            style = MaterialTheme.typography.labelMedium,
-                            fontWeight = if (isClose) FontWeight.Bold else FontWeight.Medium,
-                            color = if (isClose) MaterialTheme.colorScheme.onPrimaryContainer
-                            else MaterialTheme.colorScheme.onSurface,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        Text(
-                            text = formatPrice(value, symbol.market),
-                            style = MaterialTheme.typography.labelMedium,
-                            fontWeight = if (isClose) FontWeight.Bold else FontWeight.Normal,
-                            color = if (isClose) MaterialTheme.colorScheme.onPrimaryContainer
-                            else MaterialTheme.colorScheme.onSurface,
-                            maxLines = 1,
-                        )
-                        Spacer(Modifier.width(10.dp))
-                        Text(
-                            text = if (isClose) "기준" else formatSignedPct(gapPct),
-                            modifier = Modifier.widthIn(min = 64.dp),
-                            textAlign = TextAlign.End,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = if (isClose) MaterialTheme.colorScheme.onPrimaryContainer
-                            else MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                        )
+                            RsiGauge(rsi = today.rsi)
+                        }
                     }
+                    IndicatorType.MACD -> today.macd?.let { MacdStateSection(it) }
+                    IndicatorType.BOLLINGER -> today.bollinger?.let { BollingerStateSection(it, symbol.market) }
+                    IndicatorType.VOLUME -> today.volume?.let { VolumeStateSection(it) }
                 }
-            }
-
-            HorizontalDivider()
-
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text(
-                    text = "RSI(14): ${String.format(Locale.US, "%.1f", today.rsi)} · ${today.rsiLabel}",
-                    style = MaterialTheme.typography.bodyMedium,
-                    fontWeight = FontWeight.SemiBold,
-                )
-                RsiGauge(rsi = today.rsi)
             }
 
             Text(
@@ -2011,9 +2098,287 @@ private fun TodayStateCard(symbol: SymbolItem, analysis: Analysis, fetch: FetchR
 }
 
 @Composable
+private fun MaLadderSection(today: MarketState, market: Market) {
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text(
+            text = "이평선 배열: ${today.trend}",
+            style = MaterialTheme.typography.bodyMedium,
+            fontWeight = FontWeight.SemiBold,
+        )
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 2.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = "지표",
+                modifier = Modifier.weight(1f),
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Text(
+                text = "가격",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Spacer(Modifier.width(10.dp))
+            Text(
+                text = "현재가 대비",
+                modifier = Modifier.widthIn(min = 64.dp),
+                textAlign = TextAlign.End,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        today.maLadder().forEach { (rawLabel, value) ->
+            val isClose = rawLabel == "종가"
+            val friendlyLabel = when (rawLabel) {
+                "종가" -> "현재 종가"
+                "MA5" -> "5일선 (MA5)"
+                "MA20" -> "20일선 (MA20)"
+                "MA60" -> "60일선 (MA60)"
+                "MA120" -> "120일선 (MA120)"
+                else -> rawLabel
+            }
+            val gapPct = if (today.close > 0.0) (value - today.close) / today.close * 100.0 else 0.0
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(
+                        if (isClose) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f)
+                        else Color.Transparent,
+                    )
+                    .padding(horizontal = 8.dp, vertical = 5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = friendlyLabel,
+                    modifier = Modifier.weight(1f),
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = if (isClose) FontWeight.Bold else FontWeight.Medium,
+                    color = if (isClose) MaterialTheme.colorScheme.onPrimaryContainer
+                    else MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = formatPrice(value, market),
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = if (isClose) FontWeight.Bold else FontWeight.Normal,
+                    color = if (isClose) MaterialTheme.colorScheme.onPrimaryContainer
+                    else MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                )
+                Spacer(Modifier.width(10.dp))
+                Text(
+                    text = if (isClose) "기준" else formatSignedPct(gapPct),
+                    modifier = Modifier.widthIn(min = 64.dp),
+                    textAlign = TextAlign.End,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (isClose) MaterialTheme.colorScheme.onPrimaryContainer
+                    else MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun MacdStateSection(macd: MacdState) {
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Text(
+            text = "MACD(12, 26, 9): ${macd.label}",
+            style = MaterialTheme.typography.bodyMedium,
+            fontWeight = FontWeight.SemiBold,
+        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            MiniMetric("MACD선", formatSignedNumber(macd.macd), Modifier.weight(1f))
+            MiniMetric("시그널선", formatSignedNumber(macd.signal), Modifier.weight(1f))
+            MiniMetric("히스토그램", formatSignedNumber(macd.histogram), Modifier.weight(1f))
+        }
+        Text(
+            text = "구간 분류: 하락 강화 · 하락 반등 · 상승 둔화 · 상승 강화",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
+}
+
+@Composable
+private fun BollingerStateSection(bb: BollingerState, market: Market) {
+    val oddsColors = LocalOddsColors.current
+    val pctBFraction = bb.percentB.coerceIn(0.0, 1.0).toFloat()
+    val isBelowLower = bb.percentB < 0.0
+    val isAboveUpper = bb.percentB >= 1.0
+    val barColor = when {
+        isBelowLower -> oddsColors.negative
+        isAboveUpper -> oddsColors.warning
+        else -> MaterialTheme.colorScheme.primary
+    }
+    val dividerColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.5f)
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Text(
+            text = "볼린저밴드(20, ±2σ): ${bb.label} (밴드 위치 ${formatPct0(bb.percentB * 100)})",
+            style = MaterialTheme.typography.bodyMedium,
+            fontWeight = FontWeight.SemiBold,
+        )
+        BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+            val totalWidth = maxWidth
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(10.dp)
+                        .clip(RoundedCornerShape(5.dp))
+                        .background(MaterialTheme.colorScheme.outline.copy(alpha = 0.45f)),
+                ) {
+                    val fillFraction = when {
+                        isBelowLower -> 0.04f // 하단 이탈도 시각 마커로 명확히 표시
+                        else -> pctBFraction.coerceAtLeast(0.03f)
+                    }
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth(fillFraction)
+                            .fillMaxHeight()
+                            .clip(RoundedCornerShape(5.dp))
+                            .background(barColor),
+                    )
+                    Box(
+                        modifier = Modifier
+                            .offset(x = totalWidth * 0.50f)
+                            .width(2.dp)
+                            .fillMaxHeight()
+                            .background(dividerColor),
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    MiniMetric("하단 (-2σ)", formatPrice(bb.lower, market), Modifier.weight(1f))
+                    MiniMetric("중앙 (20일)", formatPrice(bb.middle, market), Modifier.weight(1f))
+                    MiniMetric("상단 (+2σ)", formatPrice(bb.upper, market), Modifier.weight(1f))
+                }
+            }
+        }
+        Text(
+            text = "구간 분류: 하단 이탈(<0%) · 하단~중앙 · 중앙~상단 · 상단 돌파(≥100%)",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
+}
+
+@Composable
+private fun VolumeStateSection(vol: VolumeState) {
+    // 0.0x ~ 2.5x 스케일에 0.7x(0.28), 1.0x(0.40), 1.5x(0.60) 경계선과 눈금 라벨을 실비율 배치
+    val scaleMax = 2.5
+    val fraction = (vol.ratio / scaleMax).coerceIn(0.0, 1.0).toFloat()
+    val dividerColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.5f)
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Text(
+            text = "거래량 비율(20일 평균): ${String.format(Locale.US, "%.2f", vol.ratio)}배 · ${vol.label}",
+            style = MaterialTheme.typography.bodyMedium,
+            fontWeight = FontWeight.SemiBold,
+        )
+        BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+            val totalWidth = maxWidth
+            Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(10.dp)
+                        .clip(RoundedCornerShape(5.dp))
+                        .background(MaterialTheme.colorScheme.outline.copy(alpha = 0.45f)),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth(fraction.coerceAtLeast(0.02f))
+                            .fillMaxHeight()
+                            .clip(RoundedCornerShape(5.dp))
+                            .background(MaterialTheme.colorScheme.primary),
+                    )
+                    listOf(0.7f / 2.5f, 1.0f / 2.5f, 1.5f / 2.5f).forEach { mark ->
+                        Box(
+                            modifier = Modifier
+                                .offset(x = totalWidth * mark)
+                                .width(2.dp)
+                                .fillMaxHeight()
+                                .background(dividerColor),
+                        )
+                    }
+                }
+                Box(modifier = Modifier.fillMaxWidth().heightIn(min = 16.dp)) {
+                    Text(
+                        text = "0",
+                        modifier = Modifier.align(Alignment.CenterStart),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Text(
+                        text = "0.7x",
+                        modifier = Modifier
+                            .align(Alignment.CenterStart)
+                            .offset(x = (totalWidth * (0.7f / 2.5f) - 10.dp).coerceAtLeast(10.dp)),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Text(
+                        text = "1.0x",
+                        modifier = Modifier
+                            .align(Alignment.CenterStart)
+                            .offset(x = (totalWidth * (1.0f / 2.5f) - 10.dp).coerceAtLeast(0.dp)),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Text(
+                        text = "1.5x",
+                        modifier = Modifier
+                            .align(Alignment.CenterStart)
+                            .offset(x = (totalWidth * (1.5f / 2.5f) - 10.dp).coerceAtLeast(0.dp)),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Text(
+                        text = "2.5x+",
+                        modifier = Modifier.align(Alignment.CenterEnd),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        text = "오늘 ${formatVolumeCompact(vol.volume)}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Text(
+                        text = "20일 평균 ${formatVolumeCompact(vol.avg20)}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+        }
+        Text(
+            text = "구간 분류: 침체(<0.7배) · 평균 미만(0.7~1배) · 평균 이상(1~1.5배) · 급증(≥1.5배)",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
+}
+
+@Composable
 private fun RsiGauge(rsi: Double) {
     val fraction = (rsi / 100.0).coerceIn(0.0, 1.0).toFloat()
-    val dividerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.85f)
+    val dividerColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.5f)
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
             val totalWidth = maxWidth
@@ -2023,7 +2388,7 @@ private fun RsiGauge(rsi: Double) {
                         .fillMaxWidth()
                         .height(10.dp)
                         .clip(RoundedCornerShape(5.dp))
-                        .background(MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)),
+                        .background(MaterialTheme.colorScheme.outline.copy(alpha = 0.45f)),
                 ) {
                     Box(
                         modifier = Modifier
@@ -2036,7 +2401,7 @@ private fun RsiGauge(rsi: Double) {
                         Box(
                             modifier = Modifier
                                 .offset(x = totalWidth * mark)
-                                .width(1.5.dp)
+                                .width(2.dp)
                                 .fillMaxHeight()
                                 .background(dividerColor),
                         )
@@ -2094,8 +2459,10 @@ private fun ErrorCard(
     message: String,
     kind: ErrorKind,
     nextWiderMonths: Int?,
+    isVolumeOnly: Boolean,
     onRetry: () -> Unit,
     onWidenPeriod: () -> Unit,
+    onDisableVolume: () -> Unit,
     onChangeSymbol: () -> Unit,
 ) {
     val oddsColors = LocalOddsColors.current
@@ -2156,6 +2523,22 @@ private fun ErrorCard(
                             border = BorderStroke(1.dp, oddsColors.negative),
                             colors = ButtonDefaults.outlinedButtonColors(contentColor = oddsColors.negative),
                         ) { Text("종목 바꾸기") }
+                    }
+                    ErrorKind.MISSING_VOLUME -> {
+                        Button(
+                            onClick = onDisableVolume,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = oddsColors.negative,
+                                contentColor = oddsColors.negativeContainer,
+                            ),
+                        ) {
+                            Text(if (isVolumeOnly) "기본(이평선·RSI)으로 보기" else "거래량 지표 빼고 보기")
+                        }
+                        OutlinedButton(
+                            onClick = onRetry,
+                            border = BorderStroke(1.dp, oddsColors.negative),
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = oddsColors.negative),
+                        ) { Text("시세 새로고침") }
                     }
                 }
             }

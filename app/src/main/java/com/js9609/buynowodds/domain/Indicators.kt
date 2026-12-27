@@ -71,6 +71,164 @@ object Indicators {
         else -> "혼조"
     }
 
+    /** 지수이동평균(EMA). index < period - 1 은 NaN, 초기값은 첫 period 구간 SMA. */
+    fun ema(values: DoubleArray, period: Int): DoubleArray {
+        require(period > 0) { "period must be positive" }
+        val out = DoubleArray(values.size) { Double.NaN }
+        if (values.size < period) return out
+        var sum = 0.0
+        for (i in 0 until period) sum += values[i]
+        out[period - 1] = sum / period
+        val k = 2.0 / (period + 1)
+        for (i in period until values.size) {
+            out[i] = values[i] * k + out[i - 1] * (1.0 - k)
+        }
+        return out
+    }
+
+    data class MacdSeries(
+        val macd: DoubleArray,
+        val signal: DoubleArray,
+        val histogram: DoubleArray,
+    )
+
+    /** MACD(12, 26, 9). index < slow + signal - 2 (= 33) 의 signal/histogram 은 NaN. */
+    fun macd(values: DoubleArray, fast: Int = 12, slow: Int = 26, signal: Int = 9): MacdSeries {
+        require(fast > 0 && slow > fast && signal > 0) { "Invalid MACD periods: $fast/$slow/$signal" }
+        val n = values.size
+        val macdLine = DoubleArray(n) { Double.NaN }
+        val signalLine = DoubleArray(n) { Double.NaN }
+        val hist = DoubleArray(n) { Double.NaN }
+        if (n < slow) return MacdSeries(macdLine, signalLine, hist)
+
+        val emaFast = ema(values, fast)
+        val emaSlow = ema(values, slow)
+        val macdStart = slow - 1
+        for (i in macdStart until n) {
+            macdLine[i] = emaFast[i] - emaSlow[i]
+        }
+
+        val signalStart = macdStart + signal - 1
+        if (n <= signalStart) return MacdSeries(macdLine, signalLine, hist)
+
+        var sum = 0.0
+        for (i in macdStart..signalStart) sum += macdLine[i]
+        signalLine[signalStart] = sum / signal
+        hist[signalStart] = macdLine[signalStart] - signalLine[signalStart]
+        val k = 2.0 / (signal + 1)
+        for (i in signalStart + 1 until n) {
+            signalLine[i] = macdLine[i] * k + signalLine[i - 1] * (1.0 - k)
+            hist[i] = macdLine[i] - signalLine[i]
+        }
+        return MacdSeries(macdLine, signalLine, hist)
+    }
+
+    /** MACD 4분류: 0=상승강화(>=0,>=0), 1=상승둔화(>=0,<0), 2=하락반등(<0,>=0), 3=하락강화(<0,<0). */
+    fun macdBucket(macd: Double, histogram: Double): Int {
+        require(!macd.isNaN() && !histogram.isNaN()) { "MACD/histogram must not be NaN" }
+        return when {
+            macd >= 0.0 && histogram >= 0.0 -> 0
+            macd >= 0.0 -> 1
+            histogram >= 0.0 -> 2
+            else -> 3
+        }
+    }
+
+    data class BollingerSeries(
+        val upper: DoubleArray,
+        val middle: DoubleArray,
+        val lower: DoubleArray,
+        val percentB: DoubleArray,
+    )
+
+    /** 볼린저밴드(20, ±2σ, 모표준편차). index < period - 1 은 NaN. */
+    fun bollinger(values: DoubleArray, period: Int = 20, mult: Double = 2.0): BollingerSeries {
+        require(period > 1 && mult.isFinite() && mult > 0.0) { "Invalid Bollinger params" }
+        val n = values.size
+        val middle = sma(values, period)
+        val upper = DoubleArray(n) { Double.NaN }
+        val lower = DoubleArray(n) { Double.NaN }
+        val percentB = DoubleArray(n) { Double.NaN }
+        if (n < period) return BollingerSeries(upper, middle, lower, percentB)
+
+        for (i in period - 1 until n) {
+            val m = middle[i]
+            var sq = 0.0
+            for (j in i - period + 1..i) {
+                val d = values[j] - m
+                sq += d * d
+            }
+            val sd = sqrt(sq / period)
+            val u = m + mult * sd
+            val l = m - mult * sd
+            upper[i] = u
+            lower[i] = l
+            val band = u - l
+            val eps = maxOf(1e-15, kotlin.math.abs(m) * 1e-10)
+            percentB[i] = if (band <= eps) 0.5 else (values[i] - l) / band
+        }
+        return BollingerSeries(upper, middle, lower, percentB)
+    }
+
+    /** 볼린저 %B 4분류: 0=하단 이탈(<0), 1=하단~중앙(0~0.5), 2=중앙~상단(0.5~1), 3=상단 돌파(>=1). */
+    fun bollingerBucket(percentB: Double): Int {
+        require(!percentB.isNaN()) { "percentB must not be NaN" }
+        return when {
+            percentB < 0.0 -> 0
+            percentB < 0.5 -> 1
+            percentB < 1.0 -> 2
+            else -> 3
+        }
+    }
+
+    data class VolumeSeries(
+        val avg: DoubleArray,
+        val ratio: DoubleArray,
+    )
+
+    /**
+     * 20일 평균 대비 거래량 비율(volume / avg20).
+     * 결측(NaN) 또는 0 이하 거래량은 제외하며, 20일 창 안에 유효 거래일이 minValid(15)일 이상이고 당일 거래량이 유효할 때만 산출한다.
+     */
+    fun volumeRatio(volumes: DoubleArray, period: Int = 20, minValid: Int = 15): VolumeSeries {
+        require(period > 0 && minValid in 1..period) { "Invalid volumeRatio params" }
+        val n = volumes.size
+        val avg = DoubleArray(n) { Double.NaN }
+        val ratio = DoubleArray(n) { Double.NaN }
+        if (n < period) return VolumeSeries(avg, ratio)
+
+        for (i in period - 1 until n) {
+            val cur = volumes[i]
+            if (!cur.isFinite() || cur <= 0.0) continue
+            var sum = 0.0
+            var count = 0
+            for (j in i - period + 1..i) {
+                val v = volumes[j]
+                if (v.isFinite() && v > 0.0) {
+                    sum += v
+                    count++
+                }
+            }
+            if (count >= minValid && sum.isFinite() && sum > 0.0) {
+                val a = sum / count
+                avg[i] = a
+                ratio[i] = cur / a
+            }
+        }
+        return VolumeSeries(avg, ratio)
+    }
+
+    /** 거래량 비율 4분류: 0=거래 침체(<0.7x), 1=평균 미만(0.7~1.0x), 2=평균 이상(1.0~1.5x), 3=거래 급증(>=1.5x). */
+    fun volumeBucket(ratio: Double): Int {
+        require(!ratio.isNaN()) { "volume ratio must not be NaN" }
+        return when {
+            ratio < 0.7 -> 0
+            ratio < 1.0 -> 1
+            ratio < 1.5 -> 2
+            else -> 3
+        }
+    }
+
     /** Wilson 95% 신뢰구간. */
     fun wilson(hits: Int, n: Int, z: Double = 1.96): Pair<Double, Double> {
         if (n <= 0) return 0.0 to 1.0

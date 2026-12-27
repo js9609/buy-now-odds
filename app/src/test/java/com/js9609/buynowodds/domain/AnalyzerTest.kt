@@ -313,4 +313,97 @@ class AnalyzerTest {
         assertEquals(MatchMode.LOOSE, a.month.mode)
         assertTrue(a.month.n >= 10)
     }
+
+    @Test fun macdBollingerAndVolumeRatioCrossCheckWithPython() {
+        val start = LocalDate.of(2022, 1, 1)
+        var price = 100.0
+        val candles = List(500) { i ->
+            val step = kotlin.math.sin(i * 0.13) * 1.8 + kotlin.math.cos(i * 0.047) * 1.1 + 0.06
+            price = maxOf(10.0, price + step)
+            val roundedPrice = kotlin.math.round(price * 10000.0) / 10000.0
+            val rawVol = 1_000_000.0 * (1.0 + 0.65 * kotlin.math.sin(i * 0.27) + 0.35 * kotlin.math.cos(i * 0.11))
+            val roundedVol = kotlin.math.round(rawVol * 100.0) / 100.0
+            Candle(start.plusDays(i.toLong()), roundedPrice, roundedVol)
+        }
+        val a = Analyzer.analyze(
+            rawCandles = candles,
+            months = 12,
+            targetPct = 3.0,
+            horizonDays = listOf(5, 21),
+            indicators = setOf(IndicatorType.MACD, IndicatorType.BOLLINGER, IndicatorType.VOLUME),
+        )
+        assertEquals(setOf(IndicatorType.MACD, IndicatorType.BOLLINGER, IndicatorType.VOLUME), a.indicators)
+        val macd = a.today.macd!!
+        val bb = a.today.bollinger!!
+        val vol = a.today.volume!!
+        assertEquals(-2.1901740, macd.macd, 1e-5)
+        assertEquals(-4.9993800, macd.signal, 1e-5)
+        assertEquals(2.8092060, macd.histogram, 1e-5)
+        assertEquals(2, macd.bucket) // 하락 반등 (macd < 0, hist >= 0)
+        assertEquals(1.0501014, bb.percentB, 1e-5)
+        assertEquals(3, bb.bucket) // 상단 돌파 (%B >= 1.0)
+        assertEquals(1.5643440, vol.ratio, 1e-5)
+        assertEquals(3, vol.bucket) // 거래 급증 (>= 1.5x, 4분류: 0/1/2/3)
+
+        assertEquals(MatchMode.LOOSE, a.week.mode)
+        assertEquals(80, a.week.n)
+        assertEquals(38, a.week.hits)
+        assertEquals(0.475, a.week.hitProb, 1e-6)
+        assertEquals(0.7625, a.week.upProb, 1e-6)
+        assertEquals(9, a.week.clusters)
+
+        assertEquals(MatchMode.LOOSE, a.month.mode)
+        assertEquals(78, a.month.n)
+        assertEquals(19, a.month.hits)
+        assertEquals(0.2435897, a.month.hitProb, 1e-6)
+        assertEquals(8, a.month.clusters)
+    }
+
+    @Test fun missingVolumeThrowsFlaggedExceptionAndShortWarmupWorksWithoutMa() {
+        // 60일짜리 신규 상장 종목(거래량 없음): MA는 부족하지만 RSI+볼린저는 분석 가능!
+        val ipo60 = series(60) { 100.0 + it * 0.5 }
+        val ok = Analyzer.analyze(
+            rawCandles = ipo60,
+            months = 3,
+            targetPct = 1.0,
+            horizonDays = listOf(5),
+            indicators = setOf(IndicatorType.RSI, IndicatorType.BOLLINGER),
+        )
+        assertFalse(ok.today.hasMa)
+        assertTrue(ok.today.hasRsi)
+        assertTrue(ok.today.bollinger != null)
+
+        // 거래량 없는 종목에서 VOLUME 지표 요청 시 missingVolume=true 예외
+        val ex = assertThrows(InsufficientDataException::class.java) {
+            Analyzer.analyze(
+                rawCandles = series(200) { 100.0 + it * 0.2 },
+                months = 6,
+                targetPct = 1.0,
+                indicators = setOf(IndicatorType.MA, IndicatorType.VOLUME),
+            )
+        }
+        assertTrue(ex.missingVolume)
+    }
+
+    @Test fun bollingerFlatPriceAndVolumeSparseGapEdgeCases() {
+        // 고가 종목(1,000,000.3) 20일 완전 보합 시 부동소수점 ULP 오차에도 %B=0.5 유지
+        val highFlat = DoubleArray(30) { 1_000_000.3 }
+        val bb = Indicators.bollinger(highFlat)
+        assertEquals(0.5, bb.percentB.last(), 1e-9)
+        assertEquals(2, Indicators.bollingerBucket(bb.percentB.last()))
+
+        // 20일 중 3일만 거래량 결측(유효 17일 >= 15) → 안전 계산
+        val sparse = DoubleArray(25) { 1000.0 }
+        sparse[10] = Double.NaN
+        sparse[12] = 0.0
+        sparse[15] = Double.NaN
+        sparse[24] = 2000.0
+        val vs = Indicators.volumeRatio(sparse)
+        assertFalse(vs.ratio.last().isNaN())
+        assertEquals(3, Indicators.volumeBucket(vs.ratio.last()))
+
+        // 20일 중 8일 결측(유효 12일 < 15) → NaN 처리
+        val tooSparse = DoubleArray(25) { if (it in 5..12) Double.NaN else 1000.0 }
+        assertTrue(Indicators.volumeRatio(tooSparse).ratio.last().isNaN())
+    }
 }

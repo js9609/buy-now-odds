@@ -184,5 +184,54 @@ class ResultFormattersTest {
         assertEquals("0%", ResultFormatters.formatTargetPct(-0.0))
         assertEquals("-5%", ResultFormatters.formatTargetPct(-5.0))
         assertEquals("+0.0%p", ResultFormatters.formatEdgePp(-0.02))
+        assertEquals("1.25억", ResultFormatters.formatVolumeCompact(125_000_000.0))
+        assertEquals("85.4만", ResultFormatters.formatVolumeCompact(854_000.0))
+        assertEquals("9,500", ResultFormatters.formatVolumeCompact(9_500.0))
+        assertEquals("+0.0042", ResultFormatters.formatSignedNumber(0.0042))
+        assertEquals("-12,451", ResultFormatters.formatSignedNumber(-12450.82))
+        assertEquals("+123.5", ResultFormatters.formatSignedNumber(123.46))
+        assertEquals("0.00", ResultFormatters.formatSignedNumber(-0.0))
+    }
+
+    @Test fun multiIndicatorSummaryLooseCriteriaAndShareText() {
+        val state = sampleState().copy(
+            macd = com.js9609.buynowodds.domain.MacdState(1.2, 0.8, 0.4, bucket = 0),
+            bollinger = com.js9609.buynowodds.domain.BollingerState(110.0, 100.0, 90.0, 0.75, bucket = 2),
+            volume = com.js9609.buynowodds.domain.VolumeState(2_000_000.0, 1_000_000.0, 2.0, bucket = 3),
+        )
+        val inds = setOf(
+            com.js9609.buynowodds.domain.IndicatorType.MACD,
+            com.js9609.buynowodds.domain.IndicatorType.BOLLINGER,
+            com.js9609.buynowodds.domain.IndicatorType.VOLUME,
+        )
+        val a = Analysis(
+            asOf = LocalDate.of(2026, 12, 24),
+            windowStart = LocalDate.of(2025, 12, 24),
+            months = 12,
+            targetPct = 5.0,
+            today = state,
+            horizons = listOf(stats(5, n = 0, hitProb = 0.0, baselineProb = 0.3)),
+            indicators = inds,
+        )
+        val summary = ResultFormatters.formatTodaySummary(state, inds)
+        assertTrue(summary.contains("MACD 상승 강화") && summary.contains("볼린저 중앙~상단") && summary.contains("거래 급증"))
+
+        val loose = ResultFormatters.formatLooseCriteria(a)
+        assertTrue(loose.contains("MACD 매수 우위") && loose.contains("볼린저 밴드 상부") && loose.contains("거래량 평균 이상"))
+
+        val share = ResultFormatters.buildShareText(SymbolItem("AAPL", "애플", Market.US), a)
+        assertTrue(share.contains("지표: MACD·볼린저·거래량"))
+        assertTrue(share.contains("거래량 거래 급증 (2.00배)"))
+
+        // 4개 이상 지표 선택 + 표본 0건 → "지표 수를 줄이거나" 안내 포함
+        val tooMany = a.copy(
+            indicators = setOf(
+                com.js9609.buynowodds.domain.IndicatorType.MA,
+                com.js9609.buynowodds.domain.IndicatorType.RSI,
+                com.js9609.buynowodds.domain.IndicatorType.MACD,
+                com.js9609.buynowodds.domain.IndicatorType.VOLUME,
+            ),
+        )
+        assertTrue(ResultFormatters.buildTakeawaySentence(tooMany).contains("지표 수를 줄이거나"))
     }
 }
