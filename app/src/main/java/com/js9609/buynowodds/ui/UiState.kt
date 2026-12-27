@@ -1,5 +1,6 @@
 package com.js9609.buynowodds.ui
 
+import com.js9609.buynowodds.data.AlertRule
 import com.js9609.buynowodds.data.FetchResult
 import com.js9609.buynowodds.data.Market
 import com.js9609.buynowodds.data.SymbolCatalog
@@ -7,11 +8,17 @@ import com.js9609.buynowodds.data.SymbolItem
 import com.js9609.buynowodds.domain.Analysis
 import com.js9609.buynowodds.domain.Analyzer
 import com.js9609.buynowodds.domain.IndicatorType
+import com.js9609.buynowodds.domain.OptimizationReport
 
 enum class Step(val index: Int, val label: String) {
     SYMBOL(1, "종목"),
     CONFIG(2, "조건 설정"),
     RESULT(3, "결과"),
+}
+
+enum class ResultTab(val label: String) {
+    TODAY("오늘 기준 확률"),
+    OPTIMIZER("최적 조건 찾기"),
 }
 
 enum class ErrorKind {
@@ -64,6 +71,16 @@ data class UiState(
     val analysis: Analysis? = null,
     val errorMessage: String? = null,
     val errorKind: ErrorKind? = null,
+    // Step 3 최적 조건 탐색기
+    val resultTab: ResultTab = ResultTab.TODAY,
+    val optimizerHorizonDays: Int = Analyzer.MONTH,
+    val optimizing: Boolean = false,
+    val optimizationReport: OptimizationReport? = null,
+    // 조건 감시 알림
+    val alertRules: List<AlertRule> = emptyList(),
+    val showAlertsSheet: Boolean = false,
+    val checkingAlerts: Boolean = false,
+    val alertCheckStatus: String? = null,
 ) {
     val isCustomTargetIncomplete: Boolean
         get() = customTargetInput.trim().let {
@@ -75,6 +92,12 @@ data class UiState(
 
     val tooManyIndicators: Boolean
         get() = selectedIndicators.size > IndicatorType.RECOMMENDED_MAX
+
+    val enabledAlertCount: Int
+        get() = alertRules.count { it.enabled }
+
+    fun isAlertRegistered(id: String): Boolean =
+        alertRules.any { it.id == id }
 
     fun isFavorite(symbol: String): Boolean =
         favoriteSymbols.any { it.symbol.equals(symbol, ignoreCase = true) }

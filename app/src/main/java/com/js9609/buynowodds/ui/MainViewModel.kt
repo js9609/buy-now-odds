@@ -3,6 +3,10 @@ package com.js9609.buynowodds.ui
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import com.js9609.buynowodds.alerts.AlertScheduleBridge
+import com.js9609.buynowodds.data.AlertEvaluator
+import com.js9609.buynowodds.data.AlertRule
+import com.js9609.buynowodds.data.AlertStore
 import com.js9609.buynowodds.data.CancelToken
 import com.js9609.buynowodds.data.DataFetchException
 import com.js9609.buynowodds.data.FetchResult
@@ -12,11 +16,14 @@ import com.js9609.buynowodds.data.RecentSymbolsStore
 import com.js9609.buynowodds.data.RequestCancelledException
 import com.js9609.buynowodds.data.SymbolCatalog
 import com.js9609.buynowodds.data.SymbolItem
+import com.js9609.buynowodds.data.TriggeredAlert
 import com.js9609.buynowodds.data.UserPrefs
 import com.js9609.buynowodds.data.UserPrefsStore
 import com.js9609.buynowodds.domain.Analyzer
 import com.js9609.buynowodds.domain.IndicatorType
 import com.js9609.buynowodds.domain.InsufficientDataException
+import com.js9609.buynowodds.domain.StrategyCandidate
+import com.js9609.buynowodds.domain.StrategyOptimizer
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
@@ -37,7 +44,10 @@ class MainViewModel(
     private val repository: PriceRepository,
     private val recentStore: RecentSymbolsStore? = null,
     private val prefsStore: UserPrefsStore? = null,
+    private val alertStore: AlertStore? = null,
+    private val alertScheduler: AlertScheduleBridge? = null,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val computeDispatcher: CoroutineDispatcher = Dispatchers.Default,
     private val searchDebounceMs: Long = 300L,
     private val nowMillis: () -> Long = { System.currentTimeMillis() },
     private val memoryCacheTtlMillis: Long = 6L * 60 * 60 * 1000,
@@ -56,20 +66,27 @@ class MainViewModel(
 
     private val prefsMutex = Mutex()
     private val recentMutex = Mutex()
+    private val alertMutex = Mutex()
 
     private var initJob: Job? = null
     private var searchJob: Job? = null
     private var searchToken: CancelToken? = null
     private var fetchJob: Job? = null
     private var fetchToken: CancelToken? = null
+    private var optimizeJob: Job? = null
+    private var alertCheckJob: Job? = null
+    private var alertCheckToken: CancelToken? = null
     private var fetchSeq = 0L
     private var recentSeq = 0L
+    private var optimizeSeq = 0L
 
     private var userChangedMonths = false
     private var userChangedTarget = false
     private var userChangedHorizons = false
     private var userChangedIndicators = false
     private var userChangedFavorites = false
+    private var userChangedAlerts = false
+    private val removedAlertIds = HashSet<String>()
 
     private fun cancelTokenOffMain(token: CancelToken?) {
         if (token == null) return
@@ -85,19 +102,32 @@ class MainViewModel(
     override fun onCleared() {
         cancelTokenOffMain(searchToken)
         cancelTokenOffMain(fetchToken)
+        cancelTokenOffMain(alertCheckToken)
         super.onCleared()
     }
 
     init {
-        if (recentStore != null || prefsStore != null) {
+        if (recentStore != null || prefsStore != null || alertStore != null) {
             initJob = viewModelScope.launch {
                 val loadedRecent = recentStore?.let { withContext(ioDispatcher) { it.load() } }
                 val loadedPrefs = prefsStore?.let { withContext(ioDispatcher) { it.load() } }
+                val loadedAlerts = alertStore?.let { withContext(ioDispatcher) { it.load() } }
                 var configApplied = false
                 _state.update { cur ->
                     var next = cur
                     if (loadedRecent != null && recentSeq == 0L && cur.recentSymbols.isEmpty()) {
                         next = next.copy(recentSymbols = loadedRecent)
+                    }
+                    if (loadedAlerts != null) {
+                        if (!userChangedAlerts) {
+                            next = next.copy(alertRules = loadedAlerts)
+                        } else if (loadedAlerts.isNotEmpty()) {
+                            val curIds = cur.alertRules.mapTo(HashSet()) { it.id }
+                            val merged = (cur.alertRules + loadedAlerts.filterNot {
+                                it.id in curIds || it.id in removedAlertIds
+                            }).take(20)
+                            next = next.copy(alertRules = merged)
+                        }
                     }
                     if (loadedPrefs != null) {
                         if (!userChangedFavorites) {
@@ -122,7 +152,9 @@ class MainViewModel(
                                 .sorted()
                                 .take(Presets.MAX_SELECTED_HORIZONS)
                             if (validHorizons.isNotEmpty() && validHorizons != next.selectedHorizons) {
-                                next = next.copy(selectedHorizons = validHorizons)
+                                val optH = if (next.optimizerHorizonDays in validHorizons) next.optimizerHorizonDays
+                                else validHorizons.last()
+                                next = next.copy(selectedHorizons = validHorizons, optimizerHorizonDays = optH)
                                 configApplied = true
                             }
                         }
@@ -150,10 +182,11 @@ class MainViewModel(
                         }
                     }
                     if (configApplied && next.step != Step.RESULT) {
-                        next = next.copy(analysis = null)
+                        next = next.copy(analysis = null, optimizationReport = null)
                     }
                     next
                 }
+                alertScheduler?.syncSchedule(_state.value.enabledAlertCount > 0)
                 if (configApplied && _state.value.step == Step.RESULT && _state.value.history != null) {
                     recomputeFromHistory()
                 }
@@ -229,7 +262,11 @@ class MainViewModel(
         fetchToken = null
         fetchJob?.cancel()
         fetchJob = null
+        optimizeJob?.cancel()
+        optimizeJob = null
         ++fetchSeq
+        ++optimizeSeq
+        _state.update { it.copy(resultTab = ResultTab.TODAY) }
 
         val normKey = SymbolCatalog.normalizeSymbol(item.symbol)
         val memCached = readFreshMemoryCache(normKey)
@@ -241,9 +278,12 @@ class MainViewModel(
                 it.symbol.equals(item.symbol, ignoreCase = true)
             }).take(8)
             val freshCatalog = SymbolCatalog.popular
+            val optH = if (cur.optimizerHorizonDays in cur.selectedHorizons) cur.optimizerHorizonDays
+            else cur.selectedHorizons.lastOrNull() ?: Analyzer.MONTH
             cur.copy(
                 step = targetStep,
                 enteredResultDirectly = openResultImmediately,
+                showAlertsSheet = false,
                 query = "",
                 searching = false,
                 rawSearchResults = freshCatalog,
@@ -253,6 +293,9 @@ class MainViewModel(
                 loadingHistory = false,
                 history = memCached,
                 analysis = null,
+                optimizing = false,
+                optimizationReport = null,
+                optimizerHorizonDays = optH,
                 errorMessage = null,
                 errorKind = null,
                 horizonHint = null,
@@ -639,26 +682,219 @@ class MainViewModel(
         }
     }
 
-    /** 시스템 뒤로가기 처리. 즐겨찾기 1탭으로 바로 결과에 왔으면 Step 1로 복귀한다. */
-    fun navigateBack(): Boolean = when (_state.value.step) {
-        Step.RESULT -> {
-            val dest = if (_state.value.enteredResultDirectly) Step.SYMBOL else Step.CONFIG
-            if (dest == Step.SYMBOL) dismissCustomTargetError()
-            clearCustomHorizonInput()
-            _state.update {
-                it.copy(step = dest, enteredResultDirectly = false, horizonHint = null, indicatorHint = null)
-            }
-            true
+    /** 시스템 뒤로가기 처리. 알림 패널이 열려 있으면 먼저 닫고, 즐겨찾기 1탭 직행이면 Step 1로 복귀한다. */
+    fun navigateBack(): Boolean {
+        if (_state.value.showAlertsSheet) {
+            closeAlertsSheet()
+            return true
         }
-        Step.CONFIG -> {
-            dismissCustomTargetError()
-            clearCustomHorizonInput()
-            _state.update {
-                it.copy(step = Step.SYMBOL, enteredResultDirectly = false, horizonHint = null, indicatorHint = null)
+        return when (_state.value.step) {
+            Step.RESULT -> {
+                val dest = if (_state.value.enteredResultDirectly) Step.SYMBOL else Step.CONFIG
+                if (dest == Step.SYMBOL) dismissCustomTargetError()
+                clearCustomHorizonInput()
+                _state.update {
+                    it.copy(step = dest, enteredResultDirectly = false, horizonHint = null, indicatorHint = null)
+                }
+                true
             }
-            true
+            Step.CONFIG -> {
+                dismissCustomTargetError()
+                clearCustomHorizonInput()
+                _state.update {
+                    it.copy(step = Step.SYMBOL, enteredResultDirectly = false, horizonHint = null, indicatorHint = null)
+                }
+                true
+            }
+            Step.SYMBOL -> false
         }
-        Step.SYMBOL -> false
+    }
+
+    fun selectResultTab(tab: ResultTab) {
+        _state.update { cur ->
+            val optH = if (cur.optimizerHorizonDays in cur.selectedHorizons) cur.optimizerHorizonDays
+            else cur.selectedHorizons.lastOrNull() ?: Analyzer.MONTH
+            cur.copy(resultTab = tab, optimizerHorizonDays = optH)
+        }
+        if (tab == ResultTab.OPTIMIZER && _state.value.history != null) {
+            val cur = _state.value
+            val rep = cur.optimizationReport
+            val stale = rep == null ||
+                rep.months != cur.months ||
+                rep.horizonDays != cur.optimizerHorizonDays ||
+                abs(rep.targetPct - cur.targetPct) >= 1e-6
+            if (stale) runOptimization()
+        }
+    }
+
+    fun selectOptimizerHorizon(days: Int) {
+        if (days !in Analyzer.MIN_HORIZON_DAYS..Analyzer.MAX_HORIZON_DAYS) return
+        _state.update { it.copy(optimizerHorizonDays = days) }
+        if (_state.value.step == Step.RESULT && _state.value.resultTab == ResultTab.OPTIMIZER && _state.value.history != null) {
+            runOptimization()
+        }
+    }
+
+    fun runOptimization(overrideHistory: FetchResult? = null) {
+        val cur = _state.value
+        val hist = overrideHistory ?: cur.history ?: return
+        val months = cur.months
+        val horizonDays = cur.optimizerHorizonDays
+        val targetPct = cur.targetPct
+
+        optimizeJob?.cancel()
+        val seq = ++optimizeSeq
+        _state.update { it.copy(optimizing = true) }
+        optimizeJob = viewModelScope.launch {
+            try {
+                val report = withContext(computeDispatcher) {
+                    StrategyOptimizer.optimize(
+                        rawCandles = hist.candles,
+                        months = months,
+                        horizonDays = horizonDays,
+                        targetPct = targetPct,
+                    )
+                }
+                if (seq != optimizeSeq) return@launch
+                _state.update { it.copy(optimizing = false, optimizationReport = report) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                if (seq != optimizeSeq) return@launch
+                _state.update { it.copy(optimizing = false) }
+            }
+        }
+    }
+
+    /** 탐색된 최적 조건을 감시 알림 목록에 등록하거나 해제한다. 등록 시 true 반환. */
+    fun toggleAlertRule(candidate: StrategyCandidate): Boolean {
+        val cur = _state.value
+        val sym = cur.selectedSymbol ?: return false
+        val rep = cur.optimizationReport ?: return false
+        val id = AlertRule.stableId(sym.symbol, rep.horizonDays, rep.targetPct, candidate.rule)
+        val exists = cur.isAlertRegistered(id)
+        userChangedAlerts = true
+
+        val nextRules = if (exists) {
+            removedAlertIds.add(id)
+            cur.alertRules.filterNot { it.id == id }
+        } else {
+            val newRule = AlertRule(
+                id = id,
+                symbol = sym,
+                rule = candidate.rule,
+                horizonDays = rep.horizonDays,
+                targetPct = rep.targetPct,
+                expectedHitProb = candidate.total.hitProb,
+                enabled = true,
+                lastCheckedDate = rep.asOf,
+                lastMatched = candidate.todayMatched,
+                lastDetails = candidate.todayDetails.joinToString(" · "),
+                createdAtMillis = nowMillis(),
+            )
+            (listOf(newRule) + cur.alertRules.filterNot { it.id == id }).take(20)
+        }
+        _state.update { it.copy(alertRules = nextRules) }
+        persistAlerts(nextRules)
+        return !exists
+    }
+
+    fun toggleAlertEnabled(id: String) {
+        userChangedAlerts = true
+        val next = _state.value.alertRules.map { if (it.id == id) it.copy(enabled = !it.enabled) else it }
+        _state.update { it.copy(alertRules = next) }
+        persistAlerts(next)
+    }
+
+    fun removeAlertRule(id: String) {
+        userChangedAlerts = true
+        removedAlertIds.add(id)
+        val next = _state.value.alertRules.filterNot { it.id == id }
+        _state.update { it.copy(alertRules = next) }
+        persistAlerts(next)
+    }
+
+    fun openAlertsSheet() {
+        _state.update { it.copy(showAlertsSheet = true, alertCheckStatus = null) }
+    }
+
+    fun closeAlertsSheet() {
+        _state.update { it.copy(showAlertsSheet = false, alertCheckStatus = null) }
+    }
+
+    /** 사용자가 알림 목록에서 '지금 조건 확인'을 눌렀을 때 즉시 최신 일봉을 조회해 판정한다. */
+    fun checkAlertsNow(onTriggered: (List<TriggeredAlert>) -> Unit = {}) {
+        val store = alertStore ?: return
+        if (_state.value.alertRules.none { it.enabled }) {
+            _state.update { it.copy(alertCheckStatus = "켜져 있는 알림 조건이 없어요.") }
+            return
+        }
+        cancelTokenOffMain(alertCheckToken)
+        alertCheckJob?.cancel()
+        val token = CancelToken()
+        alertCheckToken = token
+        _state.update { it.copy(checkingAlerts = true, alertCheckStatus = null) }
+        alertCheckJob = viewModelScope.launch {
+            try {
+                initJob?.join()
+                val summary = alertMutex.withLock {
+                    withContext(ioDispatcher) {
+                        // 현재 메모리의 최신 목록이 저장소에 반영되도록 동기화 후 평가
+                        store.saveAll(_state.value.alertRules)
+                        AlertEvaluator(repository, store).evaluateAll(forceRefresh = true, cancelToken = token)
+                    }
+                }
+                val matchedCount = summary.updatedRules.count { it.enabled && it.lastMatched == true }
+                val msg = buildString {
+                    when {
+                        summary.newlyTriggered.isNotEmpty() ->
+                            append("${summary.newlyTriggered.size}개 조건이 오늘 충족됐어요!")
+                        matchedCount > 0 ->
+                            append("확인 완료 · 현재 ${matchedCount}개 조건 충족 중")
+                        summary.checkedCount > 0 ->
+                            append("확인 완료 · 현재 충족된 조건 없음")
+                        else ->
+                            append("네트워크를 확인해 주세요")
+                    }
+                    if (summary.failedSymbols.isNotEmpty()) {
+                        append(" (${summary.failedSymbols.size}개 종목 조회 실패)")
+                    }
+                }
+                _state.update {
+                    it.copy(
+                        checkingAlerts = false,
+                        alertRules = summary.updatedRules,
+                        alertCheckStatus = msg,
+                    )
+                }
+                if (summary.newlyTriggered.isNotEmpty()) {
+                    onTriggered(summary.newlyTriggered)
+                }
+            } catch (e: CancellationException) {
+                cancelTokenOffMain(token)
+                throw e
+            } catch (_: RequestCancelledException) {
+                _state.update { it.copy(checkingAlerts = false) }
+            } catch (e: Exception) {
+                _state.update {
+                    it.copy(
+                        checkingAlerts = false,
+                        alertCheckStatus = "확인 중 오류가 발생했어요: ${e.message ?: "알 수 없는 오류"}",
+                    )
+                }
+            }
+        }
+    }
+
+    private fun persistAlerts(snapshot: List<AlertRule>) {
+        alertScheduler?.syncSchedule(snapshot.any { it.enabled })
+        val store = alertStore ?: return
+        viewModelScope.launch {
+            initJob?.join()
+            alertMutex.withLock {
+                withContext(ioDispatcher) { store.saveAll(_state.value.alertRules) }
+            }
+        }
     }
 
     private fun readFreshMemoryCache(normKey: String): FetchResult? {
@@ -675,11 +911,13 @@ class MainViewModel(
     private fun loadHistory(symbol: String, forceRefresh: Boolean) {
         cancelTokenOffMain(fetchToken)
         fetchJob?.cancel()
+        optimizeJob?.cancel()
         val seq = ++fetchSeq
+        ++optimizeSeq
         val token = CancelToken()
         fetchToken = token
         val normKey = SymbolCatalog.normalizeSymbol(symbol)
-        _state.update { it.copy(loadingHistory = true, errorMessage = null, errorKind = null) }
+        _state.update { it.copy(loadingHistory = true, errorMessage = null, errorKind = null, optimizationReport = null) }
         fetchJob = viewModelScope.launch {
             try {
                 val result = withContext(ioDispatcher) {
@@ -707,6 +945,7 @@ class MainViewModel(
                         loadingHistory = false,
                         history = null,
                         analysis = null,
+                        optimizationReport = null,
                         errorMessage = e.message,
                         errorKind = ErrorKind.NETWORK,
                     )
@@ -718,6 +957,7 @@ class MainViewModel(
                         loadingHistory = false,
                         history = null,
                         analysis = null,
+                        optimizationReport = null,
                         errorMessage = "데이터 처리 중 오류가 발생했어요: ${e.message ?: "알 수 없는 오류"}",
                         errorKind = ErrorKind.NETWORK,
                     )
@@ -754,6 +994,20 @@ class MainViewModel(
                 )
             }
         }
+        // 최적 조건 탭이 열려 있으면 기간/목표/보유기간 변경 시 즉시 재탐색
+        if (_state.value.step == Step.RESULT && _state.value.resultTab == ResultTab.OPTIMIZER) {
+            val optH = if (_state.value.optimizerHorizonDays in _state.value.selectedHorizons) {
+                _state.value.optimizerHorizonDays
+            } else {
+                _state.value.selectedHorizons.lastOrNull() ?: Analyzer.MONTH
+            }
+            if (optH != _state.value.optimizerHorizonDays) {
+                _state.update { it.copy(optimizerHorizonDays = optH) }
+            }
+            runOptimization(hist)
+        } else {
+            _state.update { it.copy(optimizationReport = null) }
+        }
     }
 
     private fun persistPrefs() {
@@ -786,13 +1040,21 @@ class MainViewModel(
         private val repository: PriceRepository,
         private val recentStore: RecentSymbolsStore,
         private val prefsStore: UserPrefsStore,
+        private val alertStore: AlertStore? = null,
+        private val alertScheduler: AlertScheduleBridge? = null,
     ) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T {
             require(modelClass.isAssignableFrom(MainViewModel::class.java)) {
                 "Unknown ViewModel class: ${modelClass.name}"
             }
-            return MainViewModel(repository, recentStore, prefsStore) as T
+            return MainViewModel(
+                repository = repository,
+                recentStore = recentStore,
+                prefsStore = prefsStore,
+                alertStore = alertStore,
+                alertScheduler = alertScheduler,
+            ) as T
         }
     }
 }

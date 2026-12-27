@@ -504,4 +504,76 @@ class MainViewModelTest {
         advanceUntilIdle()
         assertEquals(setOf(com.js9609.buynowodds.domain.IndicatorType.MACD), prefsStore.load().indicators)
     }
+
+    @Test fun optimizerTabAlertRegistrationSchedulingAndManualCheck() = runTest(testDispatcher) {
+        val alertFile = tempFolder.newFile("alerts_vm.tsv")
+        val alertStore = com.js9609.buynowodds.data.AlertStore(alertFile)
+        val scheduleHistory = ArrayList<Boolean>()
+        val fakeScheduler = object : com.js9609.buynowodds.alerts.AlertScheduleBridge {
+            override fun syncSchedule(hasEnabledAlerts: Boolean) {
+                scheduleHistory.add(hasEnabledAlerts)
+            }
+        }
+        // 파동형 600일 시계열 + 거래량 제공
+        val start = LocalDate.of(2022, 1, 1)
+        var price = 100.0
+        val ts = ArrayList<Long>(600)
+        val cl = ArrayList<Double>(600)
+        val vl = ArrayList<Double>(600)
+        for (i in 0 until 600) {
+            val wave = kotlin.math.sin(i * 0.16) * 2.4 + kotlin.math.cos(i * 0.055) * 1.4 + 0.05
+            price = maxOf(20.0, price + wave)
+            ts.add(start.plusDays(i.toLong()).toEpochDay() * 86400L)
+            cl.add(kotlin.math.round(price * 100.0) / 100.0)
+            vl.add(1_000_000.0 + i * 500.0)
+        }
+        val waveJson = """{"chart":{"result":[{"meta":{"exchangeTimezoneName":"UTC"},"timestamp":[${ts.joinToString(",")}],"indicators":{"quote":[{"close":[${cl.joinToString(",")}],"volume":[${vl.joinToString(",")}]}],"adjclose":[{"adjclose":[${cl.joinToString(",")}]}]}}]}}"""
+        val http = object : HttpClient {
+            override fun get(url: String, cancelToken: CancelToken?): String = waveJson
+        }
+        val vm = MainViewModel(
+            repository = PriceRepository(http),
+            alertStore = alertStore,
+            alertScheduler = fakeScheduler,
+            ioDispatcher = testDispatcher,
+            computeDispatcher = testDispatcher,
+            searchDebounceMs = 0L,
+        )
+        vm.selectSymbol(SymbolItem("AAPL", "애플", Market.US), openResultImmediately = true)
+        vm.selectMonths(12)
+        vm.selectTargetPreset(3.0)
+        advanceUntilIdle()
+
+        // 최적 조건 찾기 탭 전환 → 자동 탐색 실행
+        vm.selectResultTab(ResultTab.OPTIMIZER)
+        advanceUntilIdle()
+        val report = vm.state.value.optimizationReport!!
+        assertTrue(report.candidates.isNotEmpty())
+
+        // 1등 조건 알림 등록 → 저장 + WorkManager 스케줄 활성화(true)
+        val top = report.candidates.first()
+        assertTrue(vm.toggleAlertRule(top))
+        advanceUntilIdle()
+        assertEquals(1, vm.state.value.alertRules.size)
+        assertTrue(scheduleHistory.last())
+        assertEquals(1, alertStore.load().size)
+
+        // 알림 패널 열고 뒤로가기 → Step 유지한 채 패널만 닫힘
+        vm.openAlertsSheet()
+        assertTrue(vm.state.value.showAlertsSheet)
+        assertTrue(vm.navigateBack())
+        assertFalse(vm.state.value.showAlertsSheet)
+        assertEquals(Step.RESULT, vm.state.value.step)
+
+        // 수동 조건 확인 실행
+        vm.checkAlertsNow()
+        advanceUntilIdle()
+        assertNotNull(vm.state.value.alertCheckStatus)
+
+        // 알림 삭제 → WorkManager 스케줄 해제(false)
+        vm.removeAlertRule(vm.state.value.alertRules.first().id)
+        advanceUntilIdle()
+        assertTrue(vm.state.value.alertRules.isEmpty())
+        assertFalse(scheduleHistory.last())
+    }
 }

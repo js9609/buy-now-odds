@@ -132,7 +132,15 @@ fun BuyNowOddsApp(
                 current = state.step,
                 canGoConfig = state.selectedSymbol != null,
                 canGoResult = state.selectedSymbol != null && state.canSubmitTarget,
-                onSelectStep = vm::goToStep,
+                enabledAlertCount = state.enabledAlertCount,
+                showingAlerts = state.showAlertsSheet,
+                onSelectStep = {
+                    vm.closeAlertsSheet()
+                    vm.goToStep(it)
+                },
+                onToggleAlerts = {
+                    if (state.showAlertsSheet) vm.closeAlertsSheet() else vm.openAlertsSheet()
+                },
             )
         },
     ) { innerPadding ->
@@ -143,10 +151,14 @@ fun BuyNowOddsApp(
                 .consumeWindowInsets(innerPadding)
                 .imePadding(),
         ) {
-            when (state.step) {
-                Step.SYMBOL -> SymbolSelectScreen(state, vm)
-                Step.CONFIG -> ConfigScreen(state, vm)
-                Step.RESULT -> ResultScreen(state, vm)
+            if (state.showAlertsSheet) {
+                AlertsOverlayScreen(state = state, vm = vm)
+            } else {
+                when (state.step) {
+                    Step.SYMBOL -> SymbolSelectScreen(state, vm)
+                    Step.CONFIG -> ConfigScreen(state, vm)
+                    Step.RESULT -> ResultScreen(state, vm)
+                }
             }
         }
     }
@@ -157,7 +169,10 @@ private fun StepIndicatorBar(
     current: Step,
     canGoConfig: Boolean,
     canGoResult: Boolean,
+    enabledAlertCount: Int,
+    showingAlerts: Boolean,
     onSelectStep: (Step) -> Unit,
+    onToggleAlerts: () -> Unit,
 ) {
     Surface(tonalElevation = 2.dp) {
         Column(
@@ -176,13 +191,29 @@ private fun StepIndicatorBar(
                     style = MaterialTheme.typography.titleLarge,
                     fontWeight = FontWeight.Bold,
                 )
-                Text(
-                    text = "비슷한 과거 날의 수익 확률",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = if (showingAlerts || enabledAlertCount > 0) MaterialTheme.colorScheme.primaryContainer
+                    else MaterialTheme.colorScheme.surfaceVariant,
+                    modifier = Modifier
+                        .heightIn(min = 34.dp)
+                        .clip(RoundedCornerShape(16.dp))
+                        .clickable(onClick = onToggleAlerts),
+                ) {
+                    Box(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = if (enabledAlertCount > 0) "🔔 알림 $enabledAlertCount" else "🔔 알림",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (showingAlerts || enabledAlertCount > 0) MaterialTheme.colorScheme.onPrimaryContainer
+                            else MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                        )
+                    }
+                }
             }
             Spacer(Modifier.height(8.dp))
             Row(
@@ -190,7 +221,7 @@ private fun StepIndicatorBar(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Step.entries.forEach { step ->
-                    val active = step == current
+                    val active = !showingAlerts && step == current
                     val enabled = when (step) {
                         Step.SYMBOL -> true
                         Step.CONFIG -> canGoConfig
@@ -1285,48 +1316,93 @@ private fun ResultScreen(state: UiState, vm: MainViewModel) {
                 )
             }
 
-            // 3) 확인할 시점(보유 기간) 칩 (복수 선택 1~4개)
-            LabeledChipRow(label = "보유") {
-                LazyRow(
-                    state = horizonListState,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    items(Presets.horizons, key = { "h_$it" }) { days ->
-                        FilterChip(
-                            selected = days in state.selectedHorizons,
-                            onClick = { vm.toggleHorizon(days) },
-                            label = { Text("${formatHorizonShort(days)} 뒤") },
-                        )
+            if (state.resultTab == ResultTab.TODAY) {
+                // 3) 확인할 시점(보유 기간) 칩 (복수 선택 1~4개)
+                LabeledChipRow(label = "보유") {
+                    LazyRow(
+                        state = horizonListState,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        items(Presets.horizons, key = { "h_$it" }) { days ->
+                            FilterChip(
+                                selected = days in state.selectedHorizons,
+                                onClick = { vm.toggleHorizon(days) },
+                                label = { Text("${formatHorizonShort(days)} 뒤") },
+                            )
+                        }
+                        items(customSelectedHorizons, key = { "ch_$it" }) { days ->
+                            FilterChip(
+                                selected = true,
+                                onClick = { vm.toggleHorizon(days) },
+                                label = { Text("${days}거래일 ✕") },
+                            )
+                        }
+                        item(key = "custom_horizon_chip") {
+                            FilterChip(
+                                selected = showCustomHorizon,
+                                onClick = {
+                                    if (showCustomHorizon) {
+                                        showCustomHorizon = false
+                                        keyboard?.hide()
+                                        focusManager.clearFocus()
+                                        vm.clearCustomHorizonInput()
+                                    } else {
+                                        showCustomTarget = false
+                                        showCustomHorizon = true
+                                    }
+                                },
+                                label = { Text("+ 시점") },
+                            )
+                        }
                     }
-                    items(customSelectedHorizons, key = { "ch_$it" }) { days ->
-                        FilterChip(
-                            selected = true,
-                            onClick = { vm.toggleHorizon(days) },
-                            label = { Text("${days}거래일 ✕") },
-                        )
-                    }
-                    item(key = "custom_horizon_chip") {
-                        FilterChip(
-                            selected = showCustomHorizon,
-                            onClick = {
-                                if (showCustomHorizon) {
-                                    showCustomHorizon = false
-                                    keyboard?.hide()
-                                    focusManager.clearFocus()
-                                    vm.clearCustomHorizonInput()
-                                } else {
-                                    showCustomTarget = false
-                                    showCustomHorizon = true
-                                }
-                            },
-                            label = { Text("+ 시점") },
-                        )
+                }
+
+                state.horizonHint?.let { hint ->
+                    Text(
+                        text = hint,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                }
+
+                if (showCustomHorizon) {
+                    CustomHorizonTextField(
+                        value = state.customHorizonInput,
+                        error = state.customHorizonError,
+                        onValueChange = vm::onCustomHorizonChange,
+                        onAdd = {
+                            if (vm.addCustomHorizon()) {
+                                keyboard?.hide()
+                                focusManager.clearFocus()
+                                showCustomHorizon = false
+                            }
+                        },
+                        modifier = Modifier.focusRequester(customHorizonFocus).padding(vertical = 4.dp),
+                    )
+                }
+
+                // 4) 사용할 기술적 지표 칩 (복수 선택, 최소 1개)
+                LabeledChipRow(label = "지표") {
+                    LazyRow(
+                        state = indicatorListState,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        items(Presets.indicators, key = { "ind_${it.name}" }) { ind ->
+                            FilterChip(
+                                selected = ind in state.selectedIndicators,
+                                onClick = { vm.toggleIndicator(ind) },
+                                label = { Text(ind.shortLabel) },
+                            )
+                        }
                     }
                 }
             }
+        }
 
-            state.horizonHint?.let { hint ->
+        if (state.resultTab == ResultTab.TODAY) {
+            state.indicatorHint?.let { hint ->
                 Text(
                     text = hint,
                     style = MaterialTheme.typography.labelSmall,
@@ -1334,63 +1410,27 @@ private fun ResultScreen(state: UiState, vm: MainViewModel) {
                 )
             }
 
-            if (showCustomHorizon) {
-                CustomHorizonTextField(
-                    value = state.customHorizonInput,
-                    error = state.customHorizonError,
-                    onValueChange = vm::onCustomHorizonChange,
-                    onAdd = {
-                        if (vm.addCustomHorizon()) {
-                            keyboard?.hide()
-                            focusManager.clearFocus()
-                            showCustomHorizon = false
-                        }
-                    },
-                    modifier = Modifier.focusRequester(customHorizonFocus).padding(vertical = 4.dp),
+            if (state.tooManyIndicators) {
+                val oddsColors = LocalOddsColors.current
+                InfoBanner(
+                    text = "지표 ${state.selectedIndicators.size}개 동시 적용 중 — 조건이 까다로워 표본이 크게 줄 수 있어요 (1~${IndicatorType.RECOMMENDED_MAX}개 권장).",
+                    containerColor = oddsColors.warningContainer,
+                    contentColor = oddsColors.warning,
+                    actionLabel = "기본(이평선·RSI)으로",
+                    onAction = vm::resetIndicatorsToDefault,
                 )
             }
-
-            // 4) 사용할 기술적 지표 칩 (복수 선택, 최소 1개)
-            LabeledChipRow(label = "지표") {
-                LazyRow(
-                    state = indicatorListState,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    items(Presets.indicators, key = { "ind_${it.name}" }) { ind ->
-                        FilterChip(
-                            selected = ind in state.selectedIndicators,
-                            onClick = { vm.toggleIndicator(ind) },
-                            label = { Text(ind.shortLabel) },
-                        )
-                    }
-                }
-            }
         }
 
-        state.indicatorHint?.let { hint ->
-            Text(
-                text = hint,
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.primary,
-            )
-        }
-
-        if (state.tooManyIndicators) {
-            val oddsColors = LocalOddsColors.current
-            InfoBanner(
-                text = "지표 ${state.selectedIndicators.size}개 동시 적용 중 — 조건이 까다로워 표본이 크게 줄 수 있어요 (1~${IndicatorType.RECOMMENDED_MAX}개 권장).",
-                containerColor = oddsColors.warningContainer,
-                contentColor = oddsColors.warning,
-                actionLabel = "기본(이평선·RSI)으로",
-                onAction = vm::resetIndicatorsToDefault,
-            )
-        }
+        ResultTabSwitch(
+            selected = state.resultTab,
+            onSelect = vm::selectResultTab,
+        )
 
         val nextMonths = Presets.nextWiderMonths(state.months)
 
         when {
-            state.loadingHistory && state.analysis == null -> {
+            state.loadingHistory && state.history == null -> {
                 Card(modifier = Modifier.fillMaxWidth()) {
                     Column(
                         modifier = Modifier.fillMaxWidth().padding(32.dp),
@@ -1402,7 +1442,7 @@ private fun ResultScreen(state: UiState, vm: MainViewModel) {
                     }
                 }
             }
-            state.errorMessage != null -> {
+            state.errorMessage != null && (state.history == null || state.resultTab == ResultTab.TODAY) -> {
                 ErrorCard(
                     message = state.errorMessage,
                     kind = state.errorKind ?: ErrorKind.NETWORK,
@@ -1412,6 +1452,13 @@ private fun ResultScreen(state: UiState, vm: MainViewModel) {
                     onWidenPeriod = { nextMonths?.let(vm::selectMonths) },
                     onDisableVolume = vm::disableVolumeAndRecompute,
                     onChangeSymbol = { vm.goToStep(Step.SYMBOL) },
+                )
+            }
+            state.resultTab == ResultTab.OPTIMIZER && state.history != null -> {
+                OptimizerTabContent(
+                    symbol = symbol,
+                    state = state,
+                    vm = vm,
                 )
             }
             state.analysis != null -> {
