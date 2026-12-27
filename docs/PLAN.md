@@ -28,4 +28,4 @@
 - `AnalyzerTest`(도메인 + `tools/reference.py` 교차 검증), `PriceRepositoryTest`(API/파서/v2캐시/네이버·야후 검색), `ResultFormattersTest`(포맷·한줄 요약·공유), `MainViewModelTest`(상태 전이·레이스 컨디션·지표 토글·거래량 누락 복구).
 
 ## 6. 마일스톤
-M0~M5(v0.1~v0.3 완료) → M6 가변 보유기간·종목명 검색(v0.4 완료) → M7 다중 지표 자유 선택(v0.5 완료) → M8 최적 조건 탐색기(70/30 검증) + 일봉 알림(v0.6 진행 중)
+M0~M5(v0.1~v0.3 완료) → M6 가변 보유기간·종목명 검색(v0.4 완료) → M7 다중 지표 자유 선택(v0.5 완료) → M8 최적 조건 탐색기(70/30 검증) + 일봉 알림(v0.6 완료: `StrategyOptimizer`, `AlertStore`/`DailyAlertWorker`)
