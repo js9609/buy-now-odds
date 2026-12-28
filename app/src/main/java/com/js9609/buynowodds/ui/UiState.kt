@@ -3,12 +3,15 @@ package com.js9609.buynowodds.ui
 import com.js9609.buynowodds.data.AlertRule
 import com.js9609.buynowodds.data.FetchResult
 import com.js9609.buynowodds.data.Market
+import com.js9609.buynowodds.data.ScreenerUniverse
 import com.js9609.buynowodds.data.SymbolCatalog
 import com.js9609.buynowodds.data.SymbolItem
 import com.js9609.buynowodds.domain.Analysis
 import com.js9609.buynowodds.domain.Analyzer
+import com.js9609.buynowodds.domain.EtfBenchmarkStat
 import com.js9609.buynowodds.domain.IndicatorType
 import com.js9609.buynowodds.domain.OptimizationReport
+import com.js9609.buynowodds.domain.ScreenerReport
 import com.js9609.buynowodds.domain.StockDiagnostics
 
 enum class Step(val index: Int, val label: String) {
@@ -74,6 +77,8 @@ data class UiState(
     val diagnostics: StockDiagnostics? = null,
     val loadingBenchmark: Boolean = false,
     val diagnosticsHorizonDays: Int? = null,
+    val etfBenchmarks: List<EtfBenchmarkStat> = emptyList(),
+    val loadingEtfBenchmarks: Boolean = false,
     val errorMessage: String? = null,
     val errorKind: ErrorKind? = null,
     // Step 3 최적 조건·대가 탐색기
@@ -86,6 +91,15 @@ data class UiState(
     val showAlertsSheet: Boolean = false,
     val checkingAlerts: Boolean = false,
     val alertCheckStatus: String? = null,
+    // Top 30 시장 스크리너 & 대표 ETF 비교
+    val showScreenerSheet: Boolean = false,
+    val screenerUniverse: ScreenerUniverse = ScreenerUniverse.KR_TOP30,
+    val screenerHorizonDays: Int = Analyzer.MONTH,
+    val screenerScanning: Boolean = false,
+    val screenerProgressDone: Int = 0,
+    val screenerProgressTotal: Int = 0,
+    val screenerCurrentName: String = "",
+    val screenerReport: ScreenerReport? = null,
 ) {
     val isCustomTargetIncomplete: Boolean
         get() = customTargetInput.trim().let {

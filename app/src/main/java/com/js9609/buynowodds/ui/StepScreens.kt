@@ -137,9 +137,11 @@ fun BuyNowOddsApp(
                 showingAlerts = state.showAlertsSheet,
                 onSelectStep = {
                     vm.closeAlertsSheet()
+                    vm.closeScreener()
                     vm.goToStep(it)
                 },
                 onToggleAlerts = {
+                    vm.closeScreener()
                     if (state.showAlertsSheet) vm.closeAlertsSheet() else vm.openAlertsSheet()
                 },
             )
@@ -152,10 +154,10 @@ fun BuyNowOddsApp(
                 .consumeWindowInsets(innerPadding)
                 .imePadding(),
         ) {
-            if (state.showAlertsSheet) {
-                AlertsOverlayScreen(state = state, vm = vm)
-            } else {
-                when (state.step) {
+            when {
+                state.showAlertsSheet -> AlertsOverlayScreen(state = state, vm = vm)
+                state.showScreenerSheet -> MarketScreenerScreen(state = state, vm = vm)
+                else -> when (state.step) {
                     Step.SYMBOL -> SymbolSelectScreen(state, vm)
                     Step.CONFIG -> ConfigScreen(state, vm)
                     Step.RESULT -> ResultScreen(state, vm)
@@ -333,6 +335,63 @@ private fun SymbolSelectScreen(state: UiState, vm: MainViewModel) {
             verticalArrangement = Arrangement.spacedBy(6.dp),
             contentPadding = PaddingValues(bottom = 16.dp),
         ) {
+            if (state.query.isBlank()) {
+                item(key = "screener_launcher_section") {
+                    val primaryH = state.selectedHorizons.lastOrNull() ?: com.js9609.buynowodds.domain.Analyzer.MONTH
+                    Card(
+                        modifier = Modifier.fillMaxWidth().padding(bottom = 4.dp),
+                        colors = CardDefaults.cardColors(
+                            containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.50f),
+                        ),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.30f)),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Text(
+                                text = "🏆 내 목표에 맞는 Top 30 종목 골라보기 · ETF 비교",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                            )
+                            Text(
+                                text = "목표(${formatMonthsShort(state.months)} · ${formatHorizonShort(primaryH)} 뒤 · ${formatTargetPct(state.targetPct)}) 기준 · SPY·QQQ·QLD와 직접 비교",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f),
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                com.js9609.buynowodds.data.ScreenerUniverse.entries.forEach { u ->
+                                    OutlinedButton(
+                                        onClick = {
+                                            keyboard?.hide()
+                                            focusManager.clearFocus()
+                                            vm.openScreener(u)
+                                        },
+                                        modifier = Modifier.weight(1f).heightIn(min = 38.dp),
+                                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
+                                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary),
+                                    ) {
+                                        Text(
+                                            text = u.shortLabel,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = FontWeight.Bold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             if (state.favoriteSymbols.isNotEmpty() && state.query.isBlank()) {
                 item(key = "favorites_section") {
                     Column(modifier = Modifier.padding(bottom = 6.dp)) {

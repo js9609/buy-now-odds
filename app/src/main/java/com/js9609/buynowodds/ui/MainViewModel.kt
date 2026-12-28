@@ -11,23 +11,30 @@ import com.js9609.buynowodds.data.CancelToken
 import com.js9609.buynowodds.data.DataFetchException
 import com.js9609.buynowodds.data.FetchResult
 import com.js9609.buynowodds.data.Market
+import com.js9609.buynowodds.data.MarketUniverses
 import com.js9609.buynowodds.data.PriceRepository
 import com.js9609.buynowodds.data.RecentSymbolsStore
 import com.js9609.buynowodds.data.RequestCancelledException
+import com.js9609.buynowodds.data.ScreenerUniverse
 import com.js9609.buynowodds.data.SymbolCatalog
 import com.js9609.buynowodds.data.SymbolItem
 import com.js9609.buynowodds.data.TriggeredAlert
 import com.js9609.buynowodds.data.UserPrefs
 import com.js9609.buynowodds.data.UserPrefsStore
 import com.js9609.buynowodds.domain.Analyzer
+import com.js9609.buynowodds.domain.Candle
 import com.js9609.buynowodds.domain.IndicatorType
 import com.js9609.buynowodds.domain.InsufficientDataException
+import com.js9609.buynowodds.domain.MarketScreener
 import com.js9609.buynowodds.domain.StrategyCandidate
 import com.js9609.buynowodds.domain.StrategyOptimizer
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -35,9 +42,13 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import java.math.BigDecimal
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.abs
 
 class MainViewModel(
@@ -68,6 +79,9 @@ class MainViewModel(
     private val recentMutex = Mutex()
     private val alertMutex = Mutex()
 
+    private val screenerCandleCache = ConcurrentHashMap<String, List<Candle>>()
+    private val screenerFetchResultCache = ConcurrentHashMap<String, FetchResult>()
+
     private var initJob: Job? = null
     private var searchJob: Job? = null
     private var searchToken: CancelToken? = null
@@ -76,12 +90,18 @@ class MainViewModel(
     private var optimizeJob: Job? = null
     private var benchmarkJob: Job? = null
     private var benchmarkToken: CancelToken? = null
+    private var etfBenchJob: Job? = null
+    private var etfBenchToken: CancelToken? = null
+    private var screenerJob: Job? = null
+    private var screenerToken: CancelToken? = null
     private var alertCheckJob: Job? = null
     private var alertCheckToken: CancelToken? = null
     private var fetchSeq = 0L
     private var recentSeq = 0L
     private var optimizeSeq = 0L
     private var benchmarkSeq = 0L
+    private var etfBenchSeq = 0L
+    private var screenerSeq = 0L
 
     private var userChangedMonths = false
     private var userChangedTarget = false
@@ -106,6 +126,8 @@ class MainViewModel(
         cancelTokenOffMain(searchToken)
         cancelTokenOffMain(fetchToken)
         cancelTokenOffMain(benchmarkToken)
+        cancelTokenOffMain(etfBenchToken)
+        cancelTokenOffMain(screenerToken)
         cancelTokenOffMain(alertCheckToken)
         super.onCleared()
     }
@@ -272,15 +294,22 @@ class MainViewModel(
         benchmarkToken = null
         benchmarkJob?.cancel()
         benchmarkJob = null
+        cancelTokenOffMain(etfBenchToken)
+        etfBenchToken = null
+        etfBenchJob?.cancel()
+        etfBenchJob = null
         ++fetchSeq
         ++optimizeSeq
         ++benchmarkSeq
+        ++etfBenchSeq
         _state.update {
             it.copy(
                 resultTab = ResultTab.TODAY,
                 diagnostics = null,
                 loadingBenchmark = false,
                 diagnosticsHorizonDays = null,
+                etfBenchmarks = emptyList(),
+                loadingEtfBenchmarks = false,
             )
         }
 
@@ -379,6 +408,9 @@ class MainViewModel(
         persistPrefs()
         if (_state.value.step == Step.RESULT) {
             recomputeFromHistory()
+        }
+        if (_state.value.showScreenerSheet && !_state.value.screenerScanning) {
+            recomputeScreenerFromCache()
         }
     }
 
@@ -500,6 +532,9 @@ class MainViewModel(
         if (_state.value.step == Step.RESULT) {
             recomputeFromHistory()
         }
+        if (_state.value.showScreenerSheet && !_state.value.screenerScanning) {
+            recomputeScreenerFromCache()
+        }
     }
 
     /** 숫자 키패드와 함께 쓰는 부호(±) 토글. 입력 중 음수 전환을 한 탭으로 처리한다. */
@@ -614,6 +649,9 @@ class MainViewModel(
         if (_state.value.step == Step.RESULT) {
             recomputeFromHistory()
         }
+        if (_state.value.showScreenerSheet && !_state.value.screenerScanning) {
+            recomputeScreenerFromCache()
+        }
     }
 
     /** 거래량 데이터가 없는 종목에서 1탭으로 거래량 지표를 제외하고 즉시 재분석한다. */
@@ -649,6 +687,9 @@ class MainViewModel(
         persistPrefs()
         if (_state.value.step == Step.RESULT) {
             recomputeFromHistory()
+        }
+        if (_state.value.showScreenerSheet && !_state.value.screenerScanning) {
+            recomputeScreenerFromCache()
         }
     }
 
@@ -698,10 +739,14 @@ class MainViewModel(
         }
     }
 
-    /** 시스템 뒤로가기 처리. 알림 패널이 열려 있으면 먼저 닫고, 즐겨찾기 1탭 직행이면 Step 1로 복귀한다. */
+    /** 시스템 뒤로가기 처리. 알림·스크리너 패널이 열려 있으면 먼저 닫고, 즐겨찾기/스크리너 직행이면 Step 1로 복귀한다. */
     fun navigateBack(): Boolean {
         if (_state.value.showAlertsSheet) {
             closeAlertsSheet()
+            return true
+        }
+        if (_state.value.showScreenerSheet) {
+            closeScreener()
             return true
         }
         return when (_state.value.step) {
@@ -737,6 +782,7 @@ class MainViewModel(
         }
         if (tab == ResultTab.DIAGNOSTICS && _state.value.history != null) {
             ensureBenchmarkLoaded()
+            ensureEtfBenchmarksForDiagnostics()
         }
         if (tab == ResultTab.OPTIMIZER && _state.value.history != null) {
             val cur = _state.value
@@ -751,6 +797,279 @@ class MainViewModel(
 
     fun selectDiagnosticsHorizon(days: Int) {
         _state.update { it.copy(diagnosticsHorizonDays = days) }
+        if (_state.value.step == Step.RESULT && _state.value.resultTab == ResultTab.DIAGNOSTICS) {
+            ensureEtfBenchmarksForDiagnostics()
+        }
+    }
+
+    /**
+     * 개별 종목의 리스크·진단 탭에서 대표 ETF(SPY·QQQ·QLD, 한국 종목은 KODEX 200 포함)와
+     * 동일 목표·기간·보유기간·지표 조건으로 직접 비교한다.
+     */
+    private fun ensureEtfBenchmarksForDiagnostics() {
+        val cur = _state.value
+        val sym = cur.selectedSymbol ?: return
+        val horizonDays = cur.diagnosticsHorizonDays ?: cur.selectedHorizons.lastOrNull() ?: Analyzer.MONTH
+        val months = cur.months
+        val targetPct = cur.targetPct
+        val indicators = cur.selectedIndicators
+        val etfs = if (sym.market == Market.KR) {
+            listOf(MarketUniverses.krBenchmarkEtf) + MarketUniverses.usBenchmarkEtfs
+        } else {
+            MarketUniverses.usBenchmarkEtfs
+        }
+
+        val allCached = etfs.all { screenerCandleCache.containsKey(it.symbol) }
+        if (allCached) {
+            val stats = etfs.mapNotNull { etf ->
+                val candles = screenerCandleCache[etf.symbol] ?: return@mapNotNull null
+                MarketScreener.evaluateEtfBenchmark(etf, candles, months, horizonDays, targetPct, indicators)
+            }
+            _state.update { it.copy(etfBenchmarks = stats, loadingEtfBenchmarks = false) }
+            return
+        }
+
+        cancelTokenOffMain(etfBenchToken)
+        etfBenchJob?.cancel()
+        val seq = ++etfBenchSeq
+        val token = CancelToken()
+        etfBenchToken = token
+        _state.update { it.copy(loadingEtfBenchmarks = true) }
+
+        etfBenchJob = viewModelScope.launch {
+            try {
+                val sem = Semaphore(4)
+                coroutineScope {
+                    etfs.map { etf ->
+                        async(ioDispatcher) {
+                            if (screenerCandleCache.containsKey(etf.symbol)) return@async
+                            sem.withPermit {
+                                if (token.isCancelled) return@withPermit
+                                runCatching {
+                                    val res = repository.getHistory(etf.symbol, forceRefresh = false, cancelToken = token)
+                                    screenerCandleCache[etf.symbol] = res.candles
+                                    if (!res.stale) screenerFetchResultCache[etf.symbol] = res
+                                }
+                            }
+                        }
+                    }.awaitAll()
+                }
+                if (seq != etfBenchSeq) return@launch
+                val stats = withContext(computeDispatcher) {
+                    etfs.mapNotNull { etf ->
+                        val candles = screenerCandleCache[etf.symbol] ?: return@mapNotNull null
+                        MarketScreener.evaluateEtfBenchmark(etf, candles, months, horizonDays, targetPct, indicators)
+                    }
+                }
+                if (seq != etfBenchSeq) return@launch
+                _state.update { it.copy(etfBenchmarks = stats, loadingEtfBenchmarks = false) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                if (seq != etfBenchSeq) return@launch
+                _state.update { it.copy(loadingEtfBenchmarks = false) }
+            }
+        }
+    }
+
+    /** 한국 Top 30 / 나스닥 Top 30 / 즐겨찾기 스크리너를 열고 현재 목표로 스캔한다. */
+    fun openScreener(universe: ScreenerUniverse = _state.value.screenerUniverse) {
+        _state.update { cur ->
+            val h = if (cur.screenerHorizonDays in cur.selectedHorizons) cur.screenerHorizonDays
+            else cur.selectedHorizons.lastOrNull() ?: Analyzer.MONTH
+            cur.copy(
+                showScreenerSheet = true,
+                showAlertsSheet = false,
+                screenerUniverse = universe,
+                screenerHorizonDays = h,
+            )
+        }
+        runScreenerScan(forceRefresh = false)
+    }
+
+    fun closeScreener() {
+        cancelTokenOffMain(screenerToken)
+        screenerToken = null
+        screenerJob?.cancel()
+        screenerJob = null
+        ++screenerSeq
+        _state.update { it.copy(showScreenerSheet = false, screenerScanning = false) }
+    }
+
+    fun selectScreenerUniverse(universe: ScreenerUniverse) {
+        if (_state.value.screenerUniverse == universe && _state.value.screenerReport != null && !_state.value.screenerScanning) {
+            return
+        }
+        _state.update { it.copy(screenerUniverse = universe) }
+        runScreenerScan(forceRefresh = false)
+    }
+
+    fun selectScreenerHorizon(days: Int) {
+        if (days !in Analyzer.MIN_HORIZON_DAYS..Analyzer.MAX_HORIZON_DAYS) return
+        _state.update { it.copy(screenerHorizonDays = days) }
+        if (_state.value.showScreenerSheet && !_state.value.screenerScanning) {
+            recomputeScreenerFromCache()
+        }
+    }
+
+    fun rescanScreener() {
+        runScreenerScan(forceRefresh = true)
+    }
+
+    /** 스크리너에서 종목을 탭하면 캐시된 시세를 즉시 물려받아 0ms로 결과 화면을 연다. */
+    fun selectScreenerSymbol(item: SymbolItem) {
+        val normKey = SymbolCatalog.normalizeSymbol(item.symbol)
+        screenerFetchResultCache[item.symbol]?.let { cachedFetch ->
+            if (!cachedFetch.stale) {
+                memoryCache[normKey] = MemoryCacheEntry(cachedFetch, nowMillis())
+            }
+        }
+        closeScreener()
+        selectSymbol(item, openResultImmediately = true)
+    }
+
+    private fun runScreenerScan(forceRefresh: Boolean) {
+        val cur = _state.value
+        val universe = cur.screenerUniverse
+        val universeSymbols = MarketUniverses.symbolsFor(universe, cur.favoriteSymbols)
+        val etfSymbols = MarketUniverses.benchmarkEtfsFor(universe)
+        val months = cur.months
+        val horizonDays = cur.screenerHorizonDays
+        val targetPct = cur.targetPct
+        val indicators = cur.selectedIndicators
+
+        cancelTokenOffMain(screenerToken)
+        screenerJob?.cancel()
+        val seq = ++screenerSeq
+
+        if (universeSymbols.isEmpty()) {
+            _state.update {
+                it.copy(
+                    screenerScanning = false,
+                    screenerProgressDone = 0,
+                    screenerProgressTotal = 0,
+                    screenerCurrentName = "",
+                    screenerReport = MarketScreener.rank(
+                        universe = universe,
+                        universeSymbols = emptyList(),
+                        candlesBySymbol = emptyMap(),
+                        etfSymbols = emptyList(),
+                        months = months,
+                        horizonDays = horizonDays,
+                        targetPct = targetPct,
+                        indicators = indicators,
+                        summaryBuilder = ResultFormatters::formatTodaySummary,
+                    ),
+                )
+            }
+            return
+        }
+
+        val allToFetch = (etfSymbols + universeSymbols).distinctBy { it.symbol }
+        val needFetch = if (forceRefresh) allToFetch else allToFetch.filterNot { screenerCandleCache.containsKey(it.symbol) }
+        if (needFetch.isEmpty()) {
+            recomputeScreenerFromCache()
+            return
+        }
+
+        val token = CancelToken()
+        screenerToken = token
+        val doneCounter = AtomicInteger(allToFetch.size - needFetch.size)
+        _state.update {
+            it.copy(
+                screenerScanning = true,
+                screenerProgressDone = doneCounter.get(),
+                screenerProgressTotal = allToFetch.size,
+                screenerCurrentName = needFetch.first().name,
+            )
+        }
+
+        screenerJob = viewModelScope.launch {
+            try {
+                val sem = Semaphore(4)
+                coroutineScope {
+                    needFetch.map { item ->
+                        async(ioDispatcher) {
+                            sem.withPermit {
+                                if (token.isCancelled || seq != screenerSeq) return@withPermit
+                                _state.update { s -> s.copy(screenerCurrentName = item.name) }
+                                runCatching {
+                                    val res = repository.getHistory(
+                                        rawSymbol = item.symbol,
+                                        forceRefresh = forceRefresh,
+                                        cancelToken = token,
+                                    )
+                                    screenerCandleCache[item.symbol] = res.candles
+                                    if (!res.stale) screenerFetchResultCache[item.symbol] = res
+                                }
+                                val done = doneCounter.incrementAndGet()
+                                if (seq == screenerSeq) {
+                                    _state.update { s -> s.copy(screenerProgressDone = done) }
+                                }
+                            }
+                        }
+                    }.awaitAll()
+                }
+                if (seq != screenerSeq) return@launch
+                val snapshot = HashMap(screenerCandleCache)
+                val latest = _state.value
+                val report = withContext(computeDispatcher) {
+                    MarketScreener.rank(
+                        universe = universe,
+                        universeSymbols = universeSymbols,
+                        candlesBySymbol = snapshot,
+                        etfSymbols = etfSymbols,
+                        months = latest.months,
+                        horizonDays = latest.screenerHorizonDays,
+                        targetPct = latest.targetPct,
+                        indicators = latest.selectedIndicators,
+                        summaryBuilder = ResultFormatters::formatTodaySummary,
+                    )
+                }
+                if (seq != screenerSeq) return@launch
+                _state.update {
+                    it.copy(
+                        screenerScanning = false,
+                        screenerProgressDone = allToFetch.size,
+                        screenerProgressTotal = allToFetch.size,
+                        screenerCurrentName = "",
+                        screenerReport = report,
+                    )
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                if (seq != screenerSeq) return@launch
+                _state.update { it.copy(screenerScanning = false) }
+            }
+        }
+    }
+
+    private fun recomputeScreenerFromCache() {
+        val cur = _state.value
+        val universe = cur.screenerUniverse
+        val universeSymbols = MarketUniverses.symbolsFor(universe, cur.favoriteSymbols)
+        val etfSymbols = MarketUniverses.benchmarkEtfsFor(universe)
+        val snapshot = HashMap(screenerCandleCache)
+        val seq = ++screenerSeq
+        screenerJob?.cancel()
+        screenerJob = viewModelScope.launch {
+            val report = withContext(computeDispatcher) {
+                MarketScreener.rank(
+                    universe = universe,
+                    universeSymbols = universeSymbols,
+                    candlesBySymbol = snapshot,
+                    etfSymbols = etfSymbols,
+                    months = cur.months,
+                    horizonDays = cur.screenerHorizonDays,
+                    targetPct = cur.targetPct,
+                    indicators = cur.selectedIndicators,
+                    summaryBuilder = ResultFormatters::formatTodaySummary,
+                )
+            }
+            if (seq != screenerSeq) return@launch
+            _state.update { it.copy(screenerScanning = false, screenerReport = report) }
+        }
     }
 
     private fun ensureBenchmarkLoaded(overrideHistory: FetchResult? = null) {
@@ -1132,6 +1451,7 @@ class MainViewModel(
         }
         if (_state.value.step == Step.RESULT && _state.value.resultTab == ResultTab.DIAGNOSTICS) {
             ensureBenchmarkLoaded(hist)
+            ensureEtfBenchmarksForDiagnostics()
         }
         // 최적 조건 탭이 열려 있으면 기간/목표/보유기간 변경 시 즉시 재탐색
         if (_state.value.step == Step.RESULT && _state.value.resultTab == ResultTab.OPTIMIZER) {

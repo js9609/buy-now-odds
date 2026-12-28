@@ -48,7 +48,7 @@ class MainActivity : ComponentActivity() {
                     if (openAlertsOnLaunch) vm.openAlertsSheet()
                 }
 
-                BackHandler(enabled = state.showAlertsSheet || state.step != Step.SYMBOL) {
+                BackHandler(enabled = state.showAlertsSheet || state.showScreenerSheet || state.step != Step.SYMBOL) {
                     vm.navigateBack()
                 }
                 BuyNowOddsApp(state = state, vm = vm)

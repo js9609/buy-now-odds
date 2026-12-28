@@ -124,6 +124,37 @@ internal fun DiagnosticsTabContent(
                 )
             }
         }
+
+        // 4) 대표 ETF(SPY · QQQ · QLD · KODEX 200)와 동일 목표 직접 비교
+        if (state.loadingEtfBenchmarks && state.etfBenchmarks.isEmpty()) {
+            Card(modifier = Modifier.fillMaxWidth()) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                    Text(
+                        text = "SPY · QQQ · QLD 대표 ETF와 같은 조건으로 비교하는 중...",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+        } else if (state.etfBenchmarks.isNotEmpty() && analysis != null) {
+            val activeH = state.diagnosticsHorizonDays?.takeIf { d ->
+                analysis.horizons.any { it.horizonDays == d }
+            } ?: analysis.horizons.last().horizonDays
+            val activeStats = analysis.statsFor(activeH) ?: analysis.horizons.last()
+            EtfBenchmarkSummaryCard(
+                benchmarks = state.etfBenchmarks,
+                months = analysis.months,
+                horizonDays = activeStats.horizonDays,
+                targetPct = analysis.targetPct,
+                stockHitProb = if (activeStats.n > 0) activeStats.hitProb else null,
+                stockName = symbol.name,
+            )
+        }
     }
 }
 

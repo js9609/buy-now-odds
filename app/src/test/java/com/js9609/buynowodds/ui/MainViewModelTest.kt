@@ -594,5 +594,49 @@ class MainViewModelTest {
         assertNotNull(diag!!.atr14)
         assertNotNull(diag.relativeStrength)
         assertEquals("^GSPC", diag.relativeStrength!!.benchmarkSymbol)
+        assertTrue(vm.state.value.etfBenchmarks.isNotEmpty())
+    }
+
+    @Test fun screenerScanReRankFromCacheAndSelectSymbolToResult() = runTest(testDispatcher) {
+        var httpCalls = 0
+        val http = object : HttpClient {
+            override fun get(url: String, cancelToken: CancelToken?): String {
+                httpCalls++
+                return yahooSeriesJson(days = 320)
+            }
+        }
+        val vm = MainViewModel(
+            repository = PriceRepository(http),
+            ioDispatcher = testDispatcher,
+            computeDispatcher = testDispatcher,
+            searchDebounceMs = 0L,
+        )
+        val nvda = SymbolItem("NVDA", "엔비디아", Market.US)
+        val aapl = SymbolItem("AAPL", "애플", Market.US)
+        vm.toggleFavorite(nvda)
+        vm.toggleFavorite(aapl)
+
+        vm.openScreener(com.js9609.buynowodds.data.ScreenerUniverse.FAVORITES)
+        advanceUntilIdle()
+        assertTrue(vm.state.value.showScreenerSheet)
+        assertFalse(vm.state.value.screenerScanning)
+        val firstReport = vm.state.value.screenerReport!!
+        assertEquals(2, firstReport.analyzedCount)
+        assertEquals(4, firstReport.etfBenchmarks.size) // KODEX200 + SPY + QQQ + QLD
+        val callsAfterScan = httpCalls
+
+        // 스크리너가 열린 상태에서 목표% 변경 → 네트워크 재호출 0회로 즉시 재순위화
+        vm.selectTargetPreset(10.0)
+        advanceUntilIdle()
+        assertEquals(callsAfterScan, httpCalls)
+        assertEquals(10.0, vm.state.value.screenerReport!!.targetPct, 1e-6)
+
+        // 종목 탭 → 스크리너 닫히고 캐시된 시세로 Step 3 결과 화면 직행(추가 네트워크 0회)
+        vm.selectScreenerSymbol(nvda)
+        advanceUntilIdle()
+        assertFalse(vm.state.value.showScreenerSheet)
+        assertEquals(Step.RESULT, vm.state.value.step)
+        assertEquals("NVDA", vm.state.value.selectedSymbol?.symbol)
+        assertEquals(callsAfterScan, httpCalls)
     }
 }
