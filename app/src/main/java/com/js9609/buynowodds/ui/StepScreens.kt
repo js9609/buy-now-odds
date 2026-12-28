@@ -1455,6 +1455,13 @@ private fun ResultScreen(state: UiState, vm: MainViewModel) {
                     onChangeSymbol = { vm.goToStep(Step.SYMBOL) },
                 )
             }
+            state.resultTab == ResultTab.DIAGNOSTICS && state.history != null -> {
+                DiagnosticsTabContent(
+                    symbol = symbol,
+                    state = state,
+                    vm = vm,
+                )
+            }
             state.resultTab == ResultTab.OPTIMIZER && state.history != null -> {
                 OptimizerTabContent(
                     symbol = symbol,
@@ -1469,6 +1476,10 @@ private fun ResultScreen(state: UiState, vm: MainViewModel) {
                     fetch = state.history,
                     nextWiderMonths = nextMonths,
                     onWidenPeriod = { nextMonths?.let(vm::selectMonths) },
+                    onOpenDiagnostics = { days ->
+                        vm.selectDiagnosticsHorizon(days)
+                        vm.selectResultTab(ResultTab.DIAGNOSTICS)
+                    },
                 )
             }
         }
@@ -1485,6 +1496,7 @@ private fun AnalysisContent(
     fetch: FetchResult?,
     nextWiderMonths: Int?,
     onWidenPeriod: () -> Unit,
+    onOpenDiagnostics: (Int) -> Unit,
 ) {
     val oddsColors = LocalOddsColors.current
     val looseMessage = remember(analysis) { formatLooseCriteria(analysis) }
@@ -1525,6 +1537,7 @@ private fun AnalysisContent(
                 tooManyIndicators = tooManyIndicators,
                 nextWiderMonths = nextWiderMonths,
                 onWidenPeriod = onWidenPeriod,
+                onOpenDiagnostics = { onOpenDiagnostics(stats.horizonDays) },
             )
         }
 
@@ -1703,6 +1716,7 @@ private fun HorizonCard(
     tooManyIndicators: Boolean,
     nextWiderMonths: Int?,
     onWidenPeriod: () -> Unit,
+    onOpenDiagnostics: () -> Unit = {},
 ) {
     val oddsColors = LocalOddsColors.current
     var showSamples by remember(symbolKey, stats.horizonDays, stats.n, stats.mode) { mutableStateOf(false) }
@@ -1835,6 +1849,40 @@ private fun HorizonCard(
                 value = "${formatSignedPct(stats.min * 100)}  /  ${formatSignedPct(stats.max * 100)}",
                 modifier = Modifier.fillMaxWidth(),
             )
+
+            stats.risk?.let { r ->
+                val payoffTxt = r.payoffRatio?.let { "손익비 ${String.format(Locale.US, "%.2f", it)}:1" } ?: "손익비 -"
+                val maeTxt = "평균 최대낙폭 ${formatSignedPct(r.avgMae * 100)}"
+                Surface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable(onClick = onOpenDiagnostics),
+                    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.35f),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = "$payoffTxt · $maeTxt",
+                            modifier = Modifier.weight(1f),
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            text = "리스크·진단 →",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                    }
+                }
+            }
 
             Text(
                 text = "표본 ${stats.n}일 (서로 다른 시기 ${stats.clusters}번) · 오차범위(95%) ${formatPct0(stats.ciLow * 100)}~${formatPct0(stats.ciHigh * 100)}",

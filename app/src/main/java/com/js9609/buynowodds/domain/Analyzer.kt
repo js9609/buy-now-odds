@@ -61,6 +61,7 @@ object Analyzer {
         val ma20 = Indicators.sma(closes, 20)
         val ma60 = Indicators.sma(closes, 60)
         val ma120 = Indicators.sma(closes, 120)
+        val ma200 = Indicators.sma(closes, 200)
         val rsi = Indicators.rsi(closes, 14)
         val macdSeries = Indicators.macd(closes)
         val bbSeries = Indicators.bollinger(closes)
@@ -265,6 +266,15 @@ object Analyzer {
 
             val base = eligibleInWindow.filter { it + h <= last }
             val baseHits = base.count { pctReturn(it, it + h) >= target }
+            val risk = Diagnostics.computeRiskMetrics(
+                indices = idx,
+                horizonDays = h,
+                targetRatio = target,
+                closes = closes,
+                highs = highs,
+                lows = lows,
+                ma200 = ma200,
+            )
 
             return HorizonStats(
                 horizonDays = h,
@@ -287,6 +297,7 @@ object Analyzer {
                 baselineHitProb = if (base.isEmpty()) 0.0 else baseHits.toDouble() / base.size,
                 baselineN = base.size,
                 samples = samples,
+                risk = risk,
             )
         }
 

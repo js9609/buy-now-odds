@@ -85,6 +85,66 @@ enum class IchimokuSignalType(
 }
 
 /**
+ * 일봉 가격·거래량으로 정확히 재현 가능한 투자 대가 5대 대표 전략.
+ * 1탭 과거 검증(승률·손익비·MAE) 및 WorkManager 일봉 알림 규칙으로 그대로 사용된다.
+ */
+enum class MasterSignalType(
+    val code: String,
+    val masterName: String,
+    val styleTag: String,
+    val label: String,
+    val description: String,
+    val warmupBars: Int,
+) {
+    MINERVINI_TREND(
+        code = "MNV",
+        masterName = "마크 미너비니",
+        styleTag = "추세 추종",
+        label = "미너비니 트렌드 (SEPA)",
+        description = "50>150>200일선 정배열 · 200일선 상승 · 52주 저점 +30%↑ · 고점 -25% 이내",
+        warmupBars = 252,
+    ),
+    TURTLE_BREAKOUT_20(
+        code = "T20",
+        masterName = "터틀 트레이딩",
+        styleTag = "단기 돌파",
+        label = "터틀 20일 신고가 돌파",
+        description = "종가가 직전 20거래일 최고가를 상향 돌파 (시스템 1)",
+        warmupBars = 21,
+    ),
+    TURTLE_BREAKOUT_55(
+        code = "T55",
+        masterName = "터틀 트레이딩",
+        styleTag = "중기 돌파",
+        label = "터틀 55일 신고가 돌파",
+        description = "종가가 직전 55거래일 최고가를 상향 돌파 (시스템 2)",
+        warmupBars = 56,
+    ),
+    CONNORS_RSI2(
+        code = "CR2",
+        masterName = "래리 코너스",
+        styleTag = "단기 눌림목",
+        label = "코너스 RSI(2) 눌림목",
+        description = "200일선 위 장기 상승 추세 + 초단기 RSI(2) 10 미만 과매도",
+        warmupBars = 200,
+    ),
+    WEINSTEIN_STAGE2(
+        code = "WS2",
+        masterName = "스탠 와인스타인",
+        styleTag = "거래량 돌파",
+        label = "와인스타인 2단계 상승",
+        description = "150일(30주)선 우상향 + 종가 150일선 위 + 거래량 20일 평균 1.5배↑",
+        warmupBars = 170,
+    ),
+    ;
+
+    companion object {
+        fun fromCode(code: String): MasterSignalType? =
+            entries.firstOrNull { it.code.equals(code, ignoreCase = true) }
+    }
+}
+
+/**
  * 파라미터화된 단일 기술적 지표 조건.
  * 역방향 전략 탐색(StrategyOptimizer)과 일봉 조건 감시(AlertEvaluator)에서 동일 수식을 공유한다.
  */
@@ -196,6 +256,16 @@ sealed class AtomicCondition {
         override fun encode(): String = "ICHI:${signal.code}"
     }
 
+    /** 투자 대가 5대 전략 신호(미너비니·터틀·래리 코너스·와인스타인). */
+    data class MasterSignal(
+        val signal: MasterSignalType,
+    ) : AtomicCondition() {
+        override val family: IndicatorType = IndicatorType.MA
+        override val warmupBars: Int = signal.warmupBars
+        override fun label(): String = signal.label
+        override fun encode(): String = "MASTER:${signal.code}"
+    }
+
     companion object {
         private fun fmtInt(v: Double): String =
             if (v == v.toInt().toDouble()) v.toInt().toString() else String.format(Locale.US, "%.1f", v)
@@ -255,6 +325,11 @@ sealed class AtomicCondition {
                     val sig = IchimokuSignalType.fromCode(code) ?: return null
                     IchimokuSignal(sig)
                 }
+                "MASTER" -> {
+                    val code = p.getOrNull(1) ?: return null
+                    val sig = MasterSignalType.fromCode(code) ?: return null
+                    MasterSignal(sig)
+                }
                 else -> null
             }
         }
@@ -311,7 +386,7 @@ data class StrategyCandidate(
     val todayDetails: List<String>,
 )
 
-/** 일목균형표 대표 기법 등 1탭 사전 검증 결과 (알림 등록과 동일 StrategyRule 공유). */
+/** 투자 대가·일목균형표 대표 기법 등 1탭 사전 검증 결과 (알림 등록과 동일 StrategyRule 공유). */
 data class PresetSignalResult(
     val title: String,
     val description: String,
@@ -319,6 +394,9 @@ data class PresetSignalResult(
     val performance: SplitPerformance,
     val todayMatched: Boolean,
     val todayDetail: String,
+    val masterName: String = "",
+    val styleTag: String = "",
+    val risk: RiskMetrics? = null,
 ) {
     val lowSample: Boolean get() = performance.n in 1 until Analyzer.MIN_SAMPLES
 }
@@ -340,6 +418,7 @@ data class OptimizationReport(
     val overallBaselineN: Int,
     val candidates: List<StrategyCandidate>,
     val ichimokuPresets: List<PresetSignalResult> = emptyList(),
+    val masterPresets: List<PresetSignalResult> = emptyList(),
     val emptyReason: String? = null,
 )
 
@@ -455,11 +534,28 @@ object StrategyOptimizer {
             hitByIdx[i] = r >= target
         }
 
-        // 일목균형표 대표 4대 기법(구름 상단 돌파·전환/기준 골든크로스·삼역호전·양운 위 상승)을 1탭 즉시 검증용으로 계산
+        // 일목균형표 4대 기법 & 투자 대가 5대 전략을 1탭 즉시 검증용(승률·손익비·MAE 포함)으로 계산
         val ichimokuPresets = evaluateIchimokuPresets(
             windowIndices = windowIndices,
             last = last,
+            horizonDays = horizonDays,
+            targetRatio = target,
             closes = closes,
+            highs = highs,
+            lows = lows,
+            volumes = volumes,
+            retByIdx = retByIdx,
+            hitByIdx = hitByIdx,
+            cache = cache,
+        )
+        val masterPresets = evaluateMasterPresets(
+            windowIndices = windowIndices,
+            last = last,
+            horizonDays = horizonDays,
+            targetRatio = target,
+            closes = closes,
+            highs = highs,
+            lows = lows,
             volumes = volumes,
             retByIdx = retByIdx,
             hitByIdx = hitByIdx,
@@ -480,6 +576,7 @@ object StrategyOptimizer {
                 overallBaselineProb = 0.0, overallBaselineN = windowIndices.size,
                 candidates = emptyList(),
                 ichimokuPresets = ichimokuPresets,
+                masterPresets = masterPresets,
                 emptyReason = "선택한 기간(${months}개월)의 유효 거래일이 ${windowIndices.size}일뿐이라 최소 ${minSamples}회 조건을 찾을 수 없어요. 1년~5년 이상으로 기간을 넓혀 보세요.",
             )
         }
@@ -508,6 +605,7 @@ object StrategyOptimizer {
                 overallBaselineProb = overallBaseProb, overallBaselineN = windowIndices.size,
                 candidates = emptyList(),
                 ichimokuPresets = ichimokuPresets,
+                masterPresets = masterPresets,
                 emptyReason = "선택한 기간이 70/30 탐색·검증으로 나누기에 너무 짧아요. 기간을 넓히거나 보유기간을 줄여 보세요.",
             )
         }
@@ -745,6 +843,7 @@ object StrategyOptimizer {
             overallBaselineN = windowIndices.size,
             candidates = selected,
             ichimokuPresets = ichimokuPresets,
+            masterPresets = masterPresets,
             emptyReason = emptyReason,
         )
     }
@@ -752,7 +851,11 @@ object StrategyOptimizer {
     private fun evaluateIchimokuPresets(
         windowIndices: List<Int>,
         last: Int,
+        horizonDays: Int,
+        targetRatio: Double,
         closes: DoubleArray,
+        highs: DoubleArray,
+        lows: DoubleArray,
         volumes: DoubleArray,
         retByIdx: DoubleArray,
         hitByIdx: BooleanArray,
@@ -760,43 +863,130 @@ object StrategyOptimizer {
     ): List<PresetSignalResult> {
         if (windowIndices.isEmpty() || last < 78) return emptyList()
         return IchimokuSignalType.CLASSIC_PRESETS.map { sig ->
-            val cond = AtomicCondition.IchimokuSignal(sig)
-            var n = 0; var hits = 0; var sum = 0.0; var clusters = 0; var prev = -2
-            var baseN = 0; var baseHits = 0
-            for (i in windowIndices) {
-                val (v, m) = evalFast(cond, i, closes, volumes, cache)
-                if (!v) continue
-                baseN++
-                if (hitByIdx[i]) baseHits++
-                if (m) {
-                    n++
-                    if (hitByIdx[i]) hits++
-                    sum += retByIdx[i]
-                    if (i != prev + 1) clusters++
-                    prev = i
-                }
-            }
-            val (lo, hi) = Indicators.wilson(hits, n)
-            val (todayV, todayM, todayDesc) = evalSingleAt(cond, last, closes, volumes, cache)
-            PresetSignalResult(
+            evaluateSinglePreset(
+                cond = AtomicCondition.IchimokuSignal(sig),
                 title = sig.label,
                 description = sig.description,
-                rule = StrategyRule(listOf(cond)),
-                performance = SplitPerformance(
-                    n = n,
-                    hits = hits,
-                    hitProb = if (n == 0) 0.0 else hits.toDouble() / n,
-                    baselineProb = if (baseN == 0) 0.0 else baseHits.toDouble() / baseN,
-                    baselineN = baseN,
-                    meanReturn = if (n == 0) 0.0 else sum / n,
-                    clusters = clusters,
-                    ciLow = lo,
-                    ciHigh = hi,
-                ),
-                todayMatched = todayV && todayM,
-                todayDetail = todayDesc,
+                masterName = "일목산인",
+                styleTag = "일목균형표",
+                windowIndices = windowIndices,
+                last = last,
+                horizonDays = horizonDays,
+                targetRatio = targetRatio,
+                closes = closes,
+                highs = highs,
+                lows = lows,
+                volumes = volumes,
+                retByIdx = retByIdx,
+                hitByIdx = hitByIdx,
+                cache = cache,
             )
         }
+    }
+
+    private fun evaluateMasterPresets(
+        windowIndices: List<Int>,
+        last: Int,
+        horizonDays: Int,
+        targetRatio: Double,
+        closes: DoubleArray,
+        highs: DoubleArray,
+        lows: DoubleArray,
+        volumes: DoubleArray,
+        retByIdx: DoubleArray,
+        hitByIdx: BooleanArray,
+        cache: SeriesCache,
+    ): List<PresetSignalResult> {
+        if (windowIndices.isEmpty()) return emptyList()
+        return MasterSignalType.entries.map { sig ->
+            evaluateSinglePreset(
+                cond = AtomicCondition.MasterSignal(sig),
+                title = sig.label,
+                description = sig.description,
+                masterName = sig.masterName,
+                styleTag = sig.styleTag,
+                windowIndices = windowIndices,
+                last = last,
+                horizonDays = horizonDays,
+                targetRatio = targetRatio,
+                closes = closes,
+                highs = highs,
+                lows = lows,
+                volumes = volumes,
+                retByIdx = retByIdx,
+                hitByIdx = hitByIdx,
+                cache = cache,
+            )
+        }
+    }
+
+    private fun evaluateSinglePreset(
+        cond: AtomicCondition,
+        title: String,
+        description: String,
+        masterName: String,
+        styleTag: String,
+        windowIndices: List<Int>,
+        last: Int,
+        horizonDays: Int,
+        targetRatio: Double,
+        closes: DoubleArray,
+        highs: DoubleArray,
+        lows: DoubleArray,
+        volumes: DoubleArray,
+        retByIdx: DoubleArray,
+        hitByIdx: BooleanArray,
+        cache: SeriesCache,
+    ): PresetSignalResult {
+        var n = 0; var hits = 0; var sum = 0.0; var clusters = 0; var prev = -2
+        var baseN = 0; var baseHits = 0
+        val matchedIdx = ArrayList<Int>()
+        for (i in windowIndices) {
+            val (v, m) = evalFast(cond, i, closes, volumes, cache)
+            if (!v) continue
+            baseN++
+            if (hitByIdx[i]) baseHits++
+            if (m) {
+                n++
+                matchedIdx.add(i)
+                if (hitByIdx[i]) hits++
+                sum += retByIdx[i]
+                if (i != prev + 1) clusters++
+                prev = i
+            }
+        }
+        val (lo, hi) = Indicators.wilson(hits, n)
+        val (todayV, todayM, todayDesc) = evalSingleAt(cond, last, closes, volumes, cache)
+        val risk = Diagnostics.computeRiskMetrics(
+            indices = matchedIdx,
+            horizonDays = horizonDays,
+            targetRatio = targetRatio,
+            closes = closes,
+            highs = highs,
+            lows = lows,
+            ma200 = cache.sma(200),
+        )
+        return PresetSignalResult(
+            title = title,
+            description = description,
+            rule = StrategyRule(listOf(cond)),
+            performance = SplitPerformance(
+                n = n,
+                hits = hits,
+                hitProb = if (n == 0) 0.0 else hits.toDouble() / n,
+                baselineProb = if (baseN == 0) 0.0 else baseHits.toDouble() / baseN,
+                baselineN = baseN,
+                meanReturn = if (n == 0) 0.0 else sum / n,
+                clusters = clusters,
+                ciLow = lo,
+                ciHigh = hi,
+            ),
+            todayMatched = todayV && todayM,
+            todayDetail = todayDesc,
+            masterName = masterName,
+            styleTag = styleTag,
+            risk = risk,
+        )
     }
 
     private fun buildAtomicGrid(): List<AtomicCondition> = buildList {
@@ -860,6 +1050,8 @@ object StrategyOptimizer {
         private val macdMap = HashMap<String, Indicators.MacdSeries>()
         private val bbMap = HashMap<String, Indicators.BollingerSeries>()
         private val volMap = HashMap<Int, Indicators.VolumeSeries>()
+        private val rollHighMap = HashMap<Int, DoubleArray>()
+        private val rollLowMap = HashMap<Int, DoubleArray>()
         private var ichiCache: Indicators.IchimokuSeries? = null
 
         fun sma(period: Int): DoubleArray = smaMap.getOrPut(period) { Indicators.sma(closes, period) }
@@ -878,6 +1070,52 @@ object StrategyOptimizer {
 
         fun ichimoku(): Indicators.IchimokuSeries =
             ichiCache ?: Indicators.ichimoku(highs, lows, closes).also { ichiCache = it }
+
+        /** 포함 구간 [i - period + 1 .. i] 의 최고가 (index < period - 1 은 NaN). */
+        fun rollingHigh(period: Int): DoubleArray = rollHighMap.getOrPut(period) {
+            val n = closes.size
+            val out = DoubleArray(n) { Double.NaN }
+            if (n < period) return@getOrPut out
+            val dq = ArrayDeque<Int>(period)
+            for (i in 0 until n) {
+                val h = highs[i].let { if (it.isFinite() && it > 0.0) maxOf(it, closes[i]) else closes[i] }
+                while (dq.isNotEmpty() && dq.first() <= i - period) dq.removeFirst()
+                while (dq.isNotEmpty()) {
+                    val lastIdx = dq.last()
+                    val lastH = highs[lastIdx].let { if (it.isFinite() && it > 0.0) maxOf(it, closes[lastIdx]) else closes[lastIdx] }
+                    if (lastH <= h) dq.removeLast() else break
+                }
+                dq.addLast(i)
+                if (i >= period - 1) {
+                    val best = dq.first()
+                    out[i] = highs[best].let { if (it.isFinite() && it > 0.0) maxOf(it, closes[best]) else closes[best] }
+                }
+            }
+            out
+        }
+
+        /** 포함 구간 [i - period + 1 .. i] 의 최저가 (index < period - 1 은 NaN). */
+        fun rollingLow(period: Int): DoubleArray = rollLowMap.getOrPut(period) {
+            val n = closes.size
+            val out = DoubleArray(n) { Double.NaN }
+            if (n < period) return@getOrPut out
+            val dq = ArrayDeque<Int>(period)
+            for (i in 0 until n) {
+                val l = lows[i].let { if (it.isFinite() && it > 0.0) minOf(it, closes[i]) else closes[i] }
+                while (dq.isNotEmpty() && dq.first() <= i - period) dq.removeFirst()
+                while (dq.isNotEmpty()) {
+                    val lastIdx = dq.last()
+                    val lastL = lows[lastIdx].let { if (it.isFinite() && it > 0.0) minOf(it, closes[lastIdx]) else closes[lastIdx] }
+                    if (lastL >= l) dq.removeLast() else break
+                }
+                dq.addLast(i)
+                if (i >= period - 1) {
+                    val best = dq.first()
+                    out[i] = lows[best].let { if (it.isFinite() && it > 0.0) minOf(it, closes[best]) else closes[best] }
+                }
+            }
+            out
+        }
     }
 
     private fun evalFast(
@@ -923,6 +1161,66 @@ object StrategyOptimizer {
             else true to (if (cond.above) closes[i] > m else closes[i] < m)
         }
         is AtomicCondition.IchimokuSignal -> evalIchimokuFast(cond.signal, i, closes, cache.ichimoku())
+        is AtomicCondition.MasterSignal -> evalMasterFast(cond.signal, i, closes, volumes, cache)
+    }
+
+    private fun evalMasterFast(
+        sig: MasterSignalType,
+        i: Int,
+        closes: DoubleArray,
+        volumes: DoubleArray,
+        cache: SeriesCache,
+    ): Pair<Boolean, Boolean> = when (sig) {
+        MasterSignalType.MINERVINI_TREND -> {
+            val m50 = cache.sma(50)[i]
+            val m150 = cache.sma(150)[i]
+            val m200 = cache.sma(200)[i]
+            val m200Prev = if (i >= 20) cache.sma(200)[i - 20] else Double.NaN
+            val hi252 = cache.rollingHigh(252)[i]
+            val lo252 = cache.rollingLow(252)[i]
+            if (m50.isNaN() || m150.isNaN() || m200.isNaN() || m200Prev.isNaN() || hi252.isNaN() || lo252.isNaN()) {
+                false to false
+            } else {
+                val c = closes[i]
+                val ok = c > m50 && m50 > m150 && m150 > m200 &&
+                    m200 > m200Prev &&
+                    c >= lo252 * 1.30 &&
+                    c >= hi252 * 0.75
+                true to ok
+            }
+        }
+        MasterSignalType.TURTLE_BREAKOUT_20 -> {
+            if (i < 20) false to false
+            else {
+                val prevHigh = cache.rollingHigh(20)[i - 1]
+                if (prevHigh.isNaN()) false to false
+                else true to (closes[i] > prevHigh)
+            }
+        }
+        MasterSignalType.TURTLE_BREAKOUT_55 -> {
+            if (i < 55) false to false
+            else {
+                val prevHigh = cache.rollingHigh(55)[i - 1]
+                if (prevHigh.isNaN()) false to false
+                else true to (closes[i] > prevHigh)
+            }
+        }
+        MasterSignalType.CONNORS_RSI2 -> {
+            val m200 = cache.sma(200)[i]
+            val rsi2 = cache.rsi(2)[i]
+            if (m200.isNaN() || rsi2.isNaN()) false to false
+            else true to (closes[i] > m200 && rsi2 < 10.0)
+        }
+        MasterSignalType.WEINSTEIN_STAGE2 -> {
+            val m150 = cache.sma(150)[i]
+            val m150Prev = if (i >= 20) cache.sma(150)[i - 20] else Double.NaN
+            val volR = cache.volumeRatio(20).ratio[i]
+            if (m150.isNaN() || m150Prev.isNaN() || volR.isNaN() || volumes[i].isNaN()) {
+                false to false
+            } else {
+                true to (closes[i] > m150 && m150 >= m150Prev && volR >= 1.5)
+            }
+        }
     }
 
     private fun evalIchimokuFast(
@@ -1036,8 +1334,75 @@ object StrategyOptimizer {
                     "일목 $bucketLabel($cloudType, 상단 대비 $gapSign${String.format(Locale.US, "%.1f", cloudGap)}%) · $tkLabel"
                 }
             }
+            is AtomicCondition.MasterSignal -> describeMasterAt(cond.signal, i, closes, volumes, cache)
         }
         return Triple(v, m, desc)
+    }
+
+    private fun describeMasterAt(
+        sig: MasterSignalType,
+        i: Int,
+        closes: DoubleArray,
+        volumes: DoubleArray,
+        cache: SeriesCache,
+    ): String = when (sig) {
+        MasterSignalType.MINERVINI_TREND -> {
+            val m50 = cache.sma(50)[i]
+            val m150 = cache.sma(150)[i]
+            val m200 = cache.sma(200)[i]
+            val m200Prev = if (i >= 20) cache.sma(200)[i - 20] else Double.NaN
+            val hi252 = cache.rollingHigh(252)[i]
+            val lo252 = cache.rollingLow(252)[i]
+            if (m50.isNaN() || m150.isNaN() || m200.isNaN() || m200Prev.isNaN() || hi252.isNaN() || lo252.isNaN()) {
+                "미너비니 지표 데이터 부족 (252거래일 필요)"
+            } else {
+                val c = closes[i]
+                val checks = listOf(
+                    c > m50 && m50 > m150 && m150 > m200,
+                    m200 > m200Prev,
+                    c >= lo252 * 1.30,
+                    c >= hi252 * 0.75,
+                )
+                val passed = checks.count { it }
+                val fromHi = (c - hi252) / hi252 * 100.0
+                val fromLo = (c - lo252) / lo252 * 100.0
+                "미너비니 조건 $passed/4 충족 · 52주 고점 대비 ${String.format(Locale.US, "%.1f", fromHi)}% · 저점 대비 +${String.format(Locale.US, "%.1f", fromLo)}%"
+            }
+        }
+        MasterSignalType.TURTLE_BREAKOUT_20, MasterSignalType.TURTLE_BREAKOUT_55 -> {
+            val p = if (sig == MasterSignalType.TURTLE_BREAKOUT_20) 20 else 55
+            val prevHigh = if (i >= p) cache.rollingHigh(p)[i - 1] else Double.NaN
+            if (prevHigh.isNaN()) {
+                "터틀 ${p}일 고가 데이터 부족"
+            } else {
+                val gap = (closes[i] - prevHigh) / prevHigh * 100.0
+                val sign = if (gap >= 0) "+" else ""
+                "직전 ${p}일 최고가 대비 $sign${String.format(Locale.US, "%.1f", gap)}%"
+            }
+        }
+        MasterSignalType.CONNORS_RSI2 -> {
+            val m200 = cache.sma(200)[i]
+            val rsi2 = cache.rsi(2)[i]
+            if (m200.isNaN() || rsi2.isNaN()) {
+                "코너스 RSI(2)·200일선 데이터 부족"
+            } else {
+                val trendStr = if (closes[i] > m200) "200일선 위" else "200일선 아래"
+                "$trendStr · RSI(2) ${String.format(Locale.US, "%.1f", rsi2)}"
+            }
+        }
+        MasterSignalType.WEINSTEIN_STAGE2 -> {
+            val m150 = cache.sma(150)[i]
+            val m150Prev = if (i >= 20) cache.sma(150)[i - 20] else Double.NaN
+            val volR = cache.volumeRatio(20).ratio[i]
+            if (m150.isNaN() || m150Prev.isNaN() || volR.isNaN() || volumes[i].isNaN()) {
+                "와인스타인(150일선·거래량) 데이터 부족"
+            } else {
+                val gap = (closes[i] - m150) / m150 * 100.0
+                val sign = if (gap >= 0) "+" else ""
+                val slope = if (m150 >= m150Prev) "상승" else "하락"
+                "150일선($slope) 대비 $sign${String.format(Locale.US, "%.1f", gap)}% · 거래량 ${String.format(Locale.US, "%.2f", volR)}배"
+            }
+        }
     }
 
     private fun cleanCandles(rawCandles: List<Candle>): List<Candle> {

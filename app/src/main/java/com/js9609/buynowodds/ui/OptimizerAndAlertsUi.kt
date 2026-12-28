@@ -140,6 +140,7 @@ internal fun OptimizerTabContent(
     val optimizerHorizons = remember(state.selectedHorizons) {
         (Presets.horizons + state.selectedHorizons).distinct().sorted()
     }
+    var showMasterPresets by remember(symbol.symbol) { mutableStateOf(false) }
     var showIchimokuPresets by remember(symbol.symbol) { mutableStateOf(false) }
 
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -203,7 +204,7 @@ internal fun OptimizerTabContent(
                     ) {
                         CircularProgressIndicator()
                         Text(
-                            text = "RSI·MACD·볼린저·거래량·이평선·일목균형표 변수를 탐색하는 중...",
+                            text = "대가 전략·일목균형표 및 RSI·MACD·볼린저·거래량 변수를 탐색하는 중...",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -217,17 +218,20 @@ internal fun OptimizerTabContent(
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         Text(
-                            text = "과거 백데이터에서 최소 20회 이상 검출된 고승률 지표 조합과 일목균형표 기법을 찾아드려요.",
+                            text = "투자 대가 5대 전략·일목균형표 기법과 최소 20회 이상 검출된 고승률 조합을 찾아드려요.",
                             style = MaterialTheme.typography.bodyMedium,
                         )
                         Button(onClick = { vm.runOptimization() }) {
-                            Text("최적 조건 탐색 시작")
+                            Text("최적 조건·대가 전략 탐색 시작")
                         }
                     }
                 }
             }
             else -> {
                 val report: OptimizationReport = state.optimizationReport
+                val allPresets = report.masterPresets + report.ichimokuPresets
+                val matchedPresets = allPresets.filter { it.todayMatched }
+
                 Surface(
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(12.dp),
@@ -238,7 +242,7 @@ internal fun OptimizerTabContent(
                         verticalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
                         Text(
-                            text = "${formatMonthsShort(report.months)} · ${formatHorizonShort(report.horizonDays)} 뒤 목표 ${formatTargetPct(report.targetPct)} 최적 조건",
+                            text = "${formatMonthsShort(report.months)} · ${formatHorizonShort(report.horizonDays)} 뒤 목표 ${formatTargetPct(report.targetPct)} 전략 검증",
                             style = MaterialTheme.typography.labelLarge,
                             fontWeight = FontWeight.Bold,
                             color = MaterialTheme.colorScheme.onPrimaryContainer,
@@ -263,9 +267,39 @@ internal fun OptimizerTabContent(
                     }
                 }
 
-                // 1탭 일목균형표 4대 기법 즉시 검증 & 알림 등록 카드
+                // 오늘 대가·일목 대표 신호 합의 배너
+                if (allPresets.isNotEmpty()) {
+                    ConsensusBanner(totalCount = allPresets.size, matched = matchedPresets)
+                }
+
+                // 1) 1탭 투자 대가 5대 전략 스코어카드 & 알림
+                if (report.masterPresets.isNotEmpty()) {
+                    PresetGroupCard(
+                        title = "🏆 투자 대가 5대 전략 스코어카드",
+                        collapsedSubtitle = "미너비니·터틀(20/55)·래리 코너스 RSI(2)·와인스타인 승률·손익비 검증",
+                        expandedSubtitle = "각 대가 전략의 과거 승률·손익비·최대낙폭(MAE) 확인 및 원탭 알림",
+                        presets = report.masterPresets,
+                        symbol = symbol,
+                        report = report,
+                        state = state,
+                        expanded = showMasterPresets,
+                        onToggleExpand = { showMasterPresets = !showMasterPresets },
+                        onTogglePresetAlert = { preset ->
+                            val added = vm.toggleAlertRuleForPreset(preset)
+                            if (added && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !hasNotifPermission) {
+                                permissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                            }
+                        },
+                    )
+                }
+
+                // 2) 1탭 일목균형표 4대 기법 즉시 검증 & 알림 등록 카드
                 if (report.ichimokuPresets.isNotEmpty()) {
-                    IchimokuPresetsCard(
+                    PresetGroupCard(
+                        title = "☁️ 일목균형표 4대 기법 바로 보기",
+                        collapsedSubtitle = "구름 상단 돌파·골든크로스·삼역호전·양운 위 승률 확인 · 알림 등록",
+                        expandedSubtitle = "구름 돌파·골든크로스·삼역호전·양운 추세 과거 통계 및 원탭 알림",
+                        presets = report.ichimokuPresets,
                         symbol = symbol,
                         report = report,
                         state = state,
@@ -335,7 +369,63 @@ internal fun OptimizerTabContent(
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun IchimokuPresetsCard(
+private fun ConsensusBanner(
+    totalCount: Int,
+    matched: List<PresetSignalResult>,
+) {
+    val oddsColors = LocalOddsColors.current
+    val hasMatches = matched.isNotEmpty()
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(10.dp),
+        color = if (hasMatches) oddsColors.positiveContainer.copy(alpha = 0.65f)
+        else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+            verticalArrangement = Arrangement.spacedBy(5.dp),
+        ) {
+            Text(
+                text = if (hasMatches) {
+                    "오늘 대표 기법 합의: ${totalCount}개 중 ${matched.size}개 충족"
+                } else {
+                    "오늘 대표 기법 합의: ${totalCount}개 중 충족 없음 (아래에서 알림 등록 가능)"
+                },
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.Bold,
+                color = if (hasMatches) oddsColors.positive else MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            if (hasMatches) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    matched.forEach { p ->
+                        Surface(
+                            shape = RoundedCornerShape(6.dp),
+                            color = MaterialTheme.colorScheme.surface,
+                        ) {
+                            Text(
+                                text = "✓ ${p.title}",
+                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = oddsColors.positive,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PresetGroupCard(
+    title: String,
+    collapsedSubtitle: String,
+    expandedSubtitle: String,
+    presets: List<PresetSignalResult>,
     symbol: SymbolItem,
     report: OptimizationReport,
     state: UiState,
@@ -344,7 +434,7 @@ private fun IchimokuPresetsCard(
     onTogglePresetAlert: (PresetSignalResult) -> Unit,
 ) {
     val oddsColors = LocalOddsColors.current
-    val matchedCount = report.ichimokuPresets.count { it.todayMatched }
+    val matchedCount = presets.count { it.todayMatched }
     Card(
         modifier = Modifier.fillMaxWidth(),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -366,7 +456,7 @@ private fun IchimokuPresetsCard(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text(
-                            text = "☁️ 일목균형표 4대 기법 바로 보기",
+                            text = title,
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.Bold,
                         )
@@ -383,11 +473,7 @@ private fun IchimokuPresetsCard(
                         }
                     }
                     Text(
-                        text = if (expanded) {
-                            "구름 돌파·골든크로스·삼역호전·양운 추세 과거 통계 및 원탭 알림"
-                        } else {
-                            "구름 상단 돌파 등 4가지 기법의 과거 승률 확인 · 알림 등록"
-                        },
+                        text = if (expanded) expandedSubtitle else collapsedSubtitle,
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -406,11 +492,11 @@ private fun IchimokuPresetsCard(
                     modifier = Modifier.padding(12.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    report.ichimokuPresets.forEachIndexed { idx, preset ->
+                    presets.forEachIndexed { idx, preset ->
                         if (idx > 0) HorizontalDivider()
                         val alertId = AlertRule.stableId(symbol.symbol, report.horizonDays, report.targetPct, preset.rule)
                         val registered = state.isAlertRegistered(alertId)
-                        IchimokuPresetRow(
+                        PresetSignalRow(
                             preset = preset,
                             registered = registered,
                             onToggleAlert = { onTogglePresetAlert(preset) },
@@ -424,7 +510,7 @@ private fun IchimokuPresetsCard(
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun IchimokuPresetRow(
+private fun PresetSignalRow(
     preset: PresetSignalResult,
     registered: Boolean,
     onToggleAlert: () -> Unit,
@@ -442,6 +528,19 @@ private fun IchimokuPresetRow(
                 style = MaterialTheme.typography.bodyMedium,
                 fontWeight = FontWeight.Bold,
             )
+            if (preset.styleTag.isNotBlank()) {
+                Surface(
+                    shape = RoundedCornerShape(6.dp),
+                    color = MaterialTheme.colorScheme.secondaryContainer,
+                ) {
+                    Text(
+                        text = preset.styleTag,
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                    )
+                }
+            }
             Surface(
                 shape = RoundedCornerShape(6.dp),
                 color = if (preset.todayMatched) oddsColors.positiveContainer
@@ -469,7 +568,7 @@ private fun IchimokuPresetRow(
             }
         }
         Text(
-            text = preset.description,
+            text = if (preset.masterName.isNotBlank()) "${preset.masterName} · ${preset.description}" else preset.description,
             style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
@@ -491,6 +590,16 @@ private fun IchimokuPresetRow(
                     else -> MaterialTheme.colorScheme.onSurface
                 },
             )
+            preset.risk?.let { r ->
+                val payoffStr = r.payoffRatio?.let { String.format(java.util.Locale.US, "%.2f:1", it) } ?: "-"
+                val maeStr = ResultFormatters.formatSignedPct(r.avgMae * 100.0)
+                val mfeStr = ResultFormatters.formatSignedPct(r.avgMfe * 100.0)
+                Text(
+                    text = "손익비 $payoffStr · 보유 중 평균 낙폭 $maeStr / 최대상승 $mfeStr",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
         }
         Text(
             text = "오늘: ${preset.todayDetail}",
@@ -500,14 +609,14 @@ private fun IchimokuPresetRow(
         if (registered) {
             OutlinedButton(
                 onClick = onToggleAlert,
-                modifier = Modifier.fillMaxWidth().heightIn(min = 40.dp),
+                modifier = Modifier.fillMaxWidth().heightIn(min = 42.dp),
             ) {
                 Text("✓ 알림 등록됨 (탭하여 해제)", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
             }
         } else {
             OutlinedButton(
                 onClick = onToggleAlert,
-                modifier = Modifier.fillMaxWidth().heightIn(min = 40.dp),
+                modifier = Modifier.fillMaxWidth().heightIn(min = 42.dp),
                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary),
             ) {
                 Text("🔔 ${preset.title} 오면 알림 받기", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)

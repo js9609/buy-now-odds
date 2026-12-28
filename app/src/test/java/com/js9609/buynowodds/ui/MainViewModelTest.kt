@@ -578,11 +578,21 @@ class MainViewModelTest {
 
         // 일목균형표 4대 기법 프리셋 1탭 알림 등록 → 스케줄 재활성화(true)
         assertEquals(4, report.ichimokuPresets.size)
+        assertEquals(5, report.masterPresets.size)
         val breakoutPreset = report.ichimokuPresets.first()
         assertTrue(vm.toggleAlertRuleForPreset(breakoutPreset))
         advanceUntilIdle()
         assertEquals(1, vm.state.value.alertRules.size)
         assertTrue(scheduleHistory.last())
         assertEquals(breakoutPreset.rule, alertStore.load().first().rule)
+
+        // 리스크·진단 탭 전환 → 벤치마크(^GSPC) 로드 후 상대강도(RS) 및 진단 지표 완성
+        vm.selectResultTab(ResultTab.DIAGNOSTICS)
+        advanceUntilIdle()
+        val diag = vm.state.value.diagnostics
+        assertNotNull(diag)
+        assertNotNull(diag!!.atr14)
+        assertNotNull(diag.relativeStrength)
+        assertEquals("^GSPC", diag.relativeStrength!!.benchmarkSymbol)
     }
 }

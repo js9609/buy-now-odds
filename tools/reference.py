@@ -407,8 +407,31 @@ def _demo_vector() -> List[Tuple[dt.date, float, float, float, float]]:
     return out
 
 
+def atr(highs: List[float], lows: List[float], closes: List[float], period: int = 14) -> List[float]:
+    n = len(closes)
+    out = [math.nan] * n
+    if n <= period:
+        return out
+    tr = [math.nan] * n
+    for i in range(1, n):
+        c, pc = closes[i], closes[i - 1]
+        h = max(highs[i], c) if highs[i] is not None and math.isfinite(highs[i]) and highs[i] > 0 else c
+        l = min(lows[i], c) if lows[i] is not None and math.isfinite(lows[i]) and lows[i] > 0 else c
+        tr[i] = max(h - l, abs(h - pc), abs(l - pc))
+    cur = sum(tr[1 : period + 1]) / period
+    out[period] = cur
+    for i in range(period + 1, n):
+        cur = (cur * (period - 1) + tr[i]) / period
+        out[i] = cur
+    return out
+
+
 if __name__ == "__main__":
     vec = _demo_vector()
     print("MA+RSI:", analyze(vec, months=12, target_pct=3.0, horizon_days=(5, 21, 63), indicators=("MA", "RSI")))
     print("MACD+BB+VOL:", analyze(vec, months=12, target_pct=3.0, horizon_days=(5, 21), indicators=("MACD", "BOLLINGER", "VOLUME")))
     print("ICHIMOKU:", analyze(vec, months=12, target_pct=3.0, horizon_days=(5, 21), indicators=("ICHIMOKU",)))
+    cs = [r[1] for r in vec]
+    hs = [r[3] for r in vec]
+    ls = [r[4] for r in vec]
+    print("ATR14_LAST:", atr(hs, ls, cs, 14)[-1])

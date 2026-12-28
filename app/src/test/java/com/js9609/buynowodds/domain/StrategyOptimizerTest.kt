@@ -207,4 +207,46 @@ class StrategyOptimizerTest {
             assertEquals(eval.matched, preset.todayMatched)
         }
     }
+
+    @Test fun masterStrategiesEncodeDecodeDetectionAndRiskStats() {
+        for (sig in MasterSignalType.entries) {
+            val cond = AtomicCondition.MasterSignal(sig)
+            assertEquals(cond, AtomicCondition.decode(cond.encode()))
+            assertTrue(cond.label().isNotBlank())
+        }
+
+        val start = LocalDate.of(2023, 1, 1)
+        // 터틀 20일 돌파 검증: 30일간 100원 횡보 후 마지막 날 110원 돌파
+        val turtleCandles = List(31) { i ->
+            val c = if (i < 30) 100.0 else 110.0
+            Candle(start.plusDays(i.toLong()), c, 1_000_000.0, c + 1.0, c - 1.0)
+        }
+        val turtleRule = StrategyRule(listOf(AtomicCondition.MasterSignal(MasterSignalType.TURTLE_BREAKOUT_20)))
+        assertTrue(StrategyOptimizer.evaluateLatest(turtleCandles, turtleRule).matched)
+        assertFalse(StrategyOptimizer.evaluateLatest(turtleCandles.dropLast(1), turtleRule).matched)
+
+        // 래리 코너스 RSI(2) 눌림목 검증: 250일 완만 상승(종가 > 200일선) 후 마지막 2일 급락 → RSI(2) < 10
+        val connorsCandles = List(252) { i ->
+            val c = when {
+                i < 250 -> 100.0 + i * 0.4
+                i == 250 -> 190.0
+                else -> 182.0
+            }
+            Candle(start.plusDays(i.toLong()), c, 1_000_000.0, c + 1.0, c - 1.0)
+        }
+        val connorsRule = StrategyRule(listOf(AtomicCondition.MasterSignal(MasterSignalType.CONNORS_RSI2)))
+        assertTrue(StrategyOptimizer.evaluateLatest(connorsCandles, connorsRule).matched)
+
+        // OptimizationReport에 투자 대가 5대 전략이 모두 포함되고 표본 있는 항목은 RiskMetrics 보유
+        val wave = oscillatingCandles(days = 600)
+        val report = StrategyOptimizer.optimize(rawCandles = wave, months = 12, horizonDays = 10, targetPct = 3.0)
+        assertEquals(5, report.masterPresets.size)
+        for (preset in report.masterPresets) {
+            val eval = StrategyOptimizer.evaluateLatest(wave, preset.rule)
+            assertEquals(eval.matched, preset.todayMatched)
+            if (preset.performance.n > 0) {
+                assertNotNull(preset.risk)
+            }
+        }
+    }
 }

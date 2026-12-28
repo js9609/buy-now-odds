@@ -9,6 +9,7 @@ import com.js9609.buynowodds.domain.Analysis
 import com.js9609.buynowodds.domain.Analyzer
 import com.js9609.buynowodds.domain.IndicatorType
 import com.js9609.buynowodds.domain.OptimizationReport
+import com.js9609.buynowodds.domain.StockDiagnostics
 
 enum class Step(val index: Int, val label: String) {
     SYMBOL(1, "종목"),
@@ -17,8 +18,9 @@ enum class Step(val index: Int, val label: String) {
 }
 
 enum class ResultTab(val label: String) {
-    TODAY("오늘 기준 확률"),
-    OPTIMIZER("최적 조건 찾기"),
+    TODAY("오늘 확률"),
+    DIAGNOSTICS("리스크·진단"),
+    OPTIMIZER("최적·대가"),
 }
 
 enum class ErrorKind {
@@ -69,9 +71,12 @@ data class UiState(
     val loadingHistory: Boolean = false,
     val history: FetchResult? = null,
     val analysis: Analysis? = null,
+    val diagnostics: StockDiagnostics? = null,
+    val loadingBenchmark: Boolean = false,
+    val diagnosticsHorizonDays: Int? = null,
     val errorMessage: String? = null,
     val errorKind: ErrorKind? = null,
-    // Step 3 최적 조건 탐색기
+    // Step 3 최적 조건·대가 탐색기
     val resultTab: ResultTab = ResultTab.TODAY,
     val optimizerHorizonDays: Int = Analyzer.MONTH,
     val optimizing: Boolean = false,

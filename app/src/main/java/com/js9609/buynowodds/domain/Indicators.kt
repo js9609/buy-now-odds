@@ -349,6 +349,45 @@ object Indicators {
         }
     }
 
+    /**
+     * Wilder ATR(Average True Range, 기본 14일).
+     * 고가/저가가 결측이면 종가 변동폭(|close[i] - close[i-1]|)을 사용한다. index < period 은 NaN.
+     */
+    fun atr(
+        highs: DoubleArray,
+        lows: DoubleArray,
+        closes: DoubleArray,
+        period: Int = 14,
+    ): DoubleArray {
+        require(highs.size == closes.size && lows.size == closes.size) { "OHLC array size mismatch" }
+        require(period > 0) { "ATR period must be positive" }
+        val n = closes.size
+        val out = DoubleArray(n) { Double.NaN }
+        if (n <= period) return out
+
+        val tr = DoubleArray(n) { Double.NaN }
+        for (i in 1 until n) {
+            val c = closes[i]
+            val prevC = closes[i - 1]
+            val h = highs[i].let { if (it.isFinite() && it > 0.0) maxOf(it, c) else c }
+            val l = lows[i].let { if (it.isFinite() && it > 0.0) minOf(it, c) else c }
+            val hl = h - l
+            val hc = kotlin.math.abs(h - prevC)
+            val lc = kotlin.math.abs(l - prevC)
+            tr[i] = maxOf(hl, hc, lc)
+        }
+
+        var sum = 0.0
+        for (i in 1..period) sum += tr[i]
+        var cur = sum / period
+        out[period] = cur
+        for (i in period + 1 until n) {
+            cur = (cur * (period - 1) + tr[i]) / period
+            out[i] = cur
+        }
+        return out
+    }
+
     /** Wilson 95% 신뢰구간. */
     fun wilson(hits: Int, n: Int, z: Double = 1.96): Pair<Double, Double> {
         if (n <= 0) return 0.0 to 1.0

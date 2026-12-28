@@ -74,11 +74,14 @@ class MainViewModel(
     private var fetchJob: Job? = null
     private var fetchToken: CancelToken? = null
     private var optimizeJob: Job? = null
+    private var benchmarkJob: Job? = null
+    private var benchmarkToken: CancelToken? = null
     private var alertCheckJob: Job? = null
     private var alertCheckToken: CancelToken? = null
     private var fetchSeq = 0L
     private var recentSeq = 0L
     private var optimizeSeq = 0L
+    private var benchmarkSeq = 0L
 
     private var userChangedMonths = false
     private var userChangedTarget = false
@@ -102,6 +105,7 @@ class MainViewModel(
     override fun onCleared() {
         cancelTokenOffMain(searchToken)
         cancelTokenOffMain(fetchToken)
+        cancelTokenOffMain(benchmarkToken)
         cancelTokenOffMain(alertCheckToken)
         super.onCleared()
     }
@@ -264,9 +268,21 @@ class MainViewModel(
         fetchJob = null
         optimizeJob?.cancel()
         optimizeJob = null
+        cancelTokenOffMain(benchmarkToken)
+        benchmarkToken = null
+        benchmarkJob?.cancel()
+        benchmarkJob = null
         ++fetchSeq
         ++optimizeSeq
-        _state.update { it.copy(resultTab = ResultTab.TODAY) }
+        ++benchmarkSeq
+        _state.update {
+            it.copy(
+                resultTab = ResultTab.TODAY,
+                diagnostics = null,
+                loadingBenchmark = false,
+                diagnosticsHorizonDays = null,
+            )
+        }
 
         val normKey = SymbolCatalog.normalizeSymbol(item.symbol)
         val memCached = readFreshMemoryCache(normKey)
@@ -714,7 +730,13 @@ class MainViewModel(
         _state.update { cur ->
             val optH = if (cur.optimizerHorizonDays in cur.selectedHorizons) cur.optimizerHorizonDays
             else cur.selectedHorizons.lastOrNull() ?: Analyzer.MONTH
-            cur.copy(resultTab = tab, optimizerHorizonDays = optH)
+            val diagH = cur.diagnosticsHorizonDays?.takeIf { it in cur.selectedHorizons }
+                ?: cur.selectedHorizons.lastOrNull()
+                ?: Analyzer.MONTH
+            cur.copy(resultTab = tab, optimizerHorizonDays = optH, diagnosticsHorizonDays = diagH)
+        }
+        if (tab == ResultTab.DIAGNOSTICS && _state.value.history != null) {
+            ensureBenchmarkLoaded()
         }
         if (tab == ResultTab.OPTIMIZER && _state.value.history != null) {
             val cur = _state.value
@@ -724,6 +746,68 @@ class MainViewModel(
                 rep.horizonDays != cur.optimizerHorizonDays ||
                 abs(rep.targetPct - cur.targetPct) >= 1e-6
             if (stale) runOptimization()
+        }
+    }
+
+    fun selectDiagnosticsHorizon(days: Int) {
+        _state.update { it.copy(diagnosticsHorizonDays = days) }
+    }
+
+    private fun ensureBenchmarkLoaded(overrideHistory: FetchResult? = null) {
+        val cur = _state.value
+        val sym = cur.selectedSymbol ?: return
+        val hist = overrideHistory ?: cur.history ?: return
+        val bench = com.js9609.buynowodds.domain.Diagnostics.benchmarkFor(sym.symbol, sym.market) ?: return
+        val (benchSym, benchName) = bench
+
+        // 이미 상대강도가 계산되어 있고 벤치마크가 일치하면 재요청 생략
+        if (cur.diagnostics?.relativeStrength?.benchmarkSymbol == benchSym) return
+
+        val cachedBench = readFreshMemoryCache(benchSym)
+        if (cachedBench != null) {
+            val updated = com.js9609.buynowodds.domain.Diagnostics.analyzeStock(
+                rawCandles = hist.candles,
+                benchmarkCandles = cachedBench.candles,
+                benchmarkSymbol = benchSym,
+                benchmarkName = benchName,
+            )
+            _state.update { it.copy(diagnostics = updated, loadingBenchmark = false) }
+            return
+        }
+
+        cancelTokenOffMain(benchmarkToken)
+        benchmarkJob?.cancel()
+        val seq = ++benchmarkSeq
+        val token = CancelToken()
+        benchmarkToken = token
+        _state.update { it.copy(loadingBenchmark = true) }
+
+        benchmarkJob = viewModelScope.launch {
+            try {
+                val benchFetch = withContext(ioDispatcher) {
+                    repository.getHistory(benchSym, forceRefresh = false, cancelToken = token)
+                }
+                if (seq != benchmarkSeq) return@launch
+                if (!benchFetch.stale) {
+                    memoryCache[benchSym] = MemoryCacheEntry(benchFetch, nowMillis())
+                }
+                val latestHist = _state.value.history ?: hist
+                val updated = withContext(computeDispatcher) {
+                    com.js9609.buynowodds.domain.Diagnostics.analyzeStock(
+                        rawCandles = latestHist.candles,
+                        benchmarkCandles = benchFetch.candles,
+                        benchmarkSymbol = benchSym,
+                        benchmarkName = benchName,
+                    )
+                }
+                if (seq != benchmarkSeq) return@launch
+                _state.update { it.copy(diagnostics = updated, loadingBenchmark = false) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                if (seq != benchmarkSeq) return@launch
+                _state.update { it.copy(loadingBenchmark = false) }
+            }
         }
     }
 
@@ -991,6 +1075,18 @@ class MainViewModel(
     private fun recomputeFromHistory(overrideHistory: FetchResult? = null) {
         val cur = _state.value
         val hist = overrideHistory ?: cur.history ?: return
+        val sym = cur.selectedSymbol
+        val benchInfo = sym?.let { com.js9609.buynowodds.domain.Diagnostics.benchmarkFor(it.symbol, it.market) }
+        val cachedBench = benchInfo?.let { readFreshMemoryCache(it.first) }
+        val diagnostics = runCatching {
+            com.js9609.buynowodds.domain.Diagnostics.analyzeStock(
+                rawCandles = hist.candles,
+                benchmarkCandles = cachedBench?.candles,
+                benchmarkSymbol = benchInfo?.first,
+                benchmarkName = benchInfo?.second,
+            )
+        }.getOrNull()
+
         try {
             val analysis = Analyzer.analyze(
                 rawCandles = hist.candles,
@@ -999,22 +1095,43 @@ class MainViewModel(
                 horizonDays = cur.selectedHorizons,
                 indicators = cur.selectedIndicators,
             )
-            _state.update { it.copy(analysis = analysis, errorMessage = null, errorKind = null) }
+            _state.update {
+                val diagH = it.diagnosticsHorizonDays?.takeIf { d -> d in it.selectedHorizons }
+                    ?: it.selectedHorizons.lastOrNull()
+                it.copy(
+                    analysis = analysis,
+                    diagnostics = diagnostics,
+                    diagnosticsHorizonDays = diagH,
+                    errorMessage = null,
+                    errorKind = null,
+                )
+            }
         } catch (e: InsufficientDataException) {
             val kind = when {
                 e.missingVolume -> ErrorKind.MISSING_VOLUME
                 e.emptyWindow -> ErrorKind.EMPTY_WINDOW
                 else -> ErrorKind.INSUFFICIENT_HISTORY
             }
-            _state.update { it.copy(analysis = null, errorMessage = e.message, errorKind = kind) }
+            _state.update {
+                it.copy(
+                    analysis = null,
+                    diagnostics = diagnostics,
+                    errorMessage = e.message,
+                    errorKind = kind,
+                )
+            }
         } catch (e: Exception) {
             _state.update {
                 it.copy(
                     analysis = null,
+                    diagnostics = diagnostics,
                     errorMessage = "분석 계산 중 오류가 발생했어요: ${e.message ?: "알 수 없는 오류"}",
                     errorKind = ErrorKind.NETWORK,
                 )
             }
+        }
+        if (_state.value.step == Step.RESULT && _state.value.resultTab == ResultTab.DIAGNOSTICS) {
+            ensureBenchmarkLoaded(hist)
         }
         // 최적 조건 탭이 열려 있으면 기간/목표/보유기간 변경 시 즉시 재탐색
         if (_state.value.step == Step.RESULT && _state.value.resultTab == ResultTab.OPTIMIZER) {

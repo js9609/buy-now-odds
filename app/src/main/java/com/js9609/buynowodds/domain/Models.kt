@@ -154,6 +154,25 @@ data class SampleDay(
     val hit: Boolean,
 )
 
+/** 보유기간 동안의 손익비·기대값·장중 최대 평가손실(MAE)·최대 도달수익(MFE)·국면별 승률 통계. */
+data class RiskMetrics(
+    val avgWin: Double?,             // 수익 마감일(>0) 평균 수익률 (ratio)
+    val avgLoss: Double?,            // 손실 마감일(<0) 평균 손실률 (음수 ratio)
+    val payoffRatio: Double?,        // 손익비 = avgWin / abs(avgLoss)
+    val profitFactor: Double?,       // 수익 팩터 = sum(wins) / abs(sum(losses))
+    val expectancy: Double,          // 1회 기대 수익률 (ratio)
+    val avgMae: Double,              // 보유 중 장중 최대 평가손실 평균 (<= 0)
+    val medianMae: Double,           // 보유 중 장중 최대 평가손실 중앙값 (<= 0)
+    val worstMae: Double,            // 보유 중 장중 최악 평가손실 (<= 0)
+    val avgMfe: Double,              // 보유 중 장중 최대 도달수익 평균 (>= 0)
+    val medianMfe: Double,           // 보유 중 장중 최대 도달수익 중앙값 (>= 0)
+    val bestMfe: Double,             // 보유 중 장중 최고 도달수익 (>= 0)
+    val bullRegimeN: Int = 0,        // 진입 시점이 200일선 위(상승 국면)였던 표본 수
+    val bullRegimeHitProb: Double? = null,
+    val bearRegimeN: Int = 0,        // 진입 시점이 200일선 이하(하락 국면)였던 표본 수
+    val bearRegimeHitProb: Double? = null,
+)
+
 data class HorizonStats(
     val horizonDays: Int,
     val mode: MatchMode,
@@ -172,6 +191,7 @@ data class HorizonStats(
     val baselineHitProb: Double,
     val baselineN: Int,
     val samples: List<SampleDay> = emptyList(), // 최신순 정렬
+    val risk: RiskMetrics? = null,
 ) {
     val lowSample: Boolean get() = n in 1 until Analyzer.MIN_SAMPLES
     val edge: Double? get() = if (n > 0 && baselineN > 0) hitProb - baselineHitProb else null
