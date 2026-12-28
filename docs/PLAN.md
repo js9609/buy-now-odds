@@ -21,11 +21,12 @@
 ## 4. 알고리즘 (domain)
 - 입력 정제(유한 양수 가격 필터, 날짜 중복 제거 시 유효 거래량·고가·저가 보존, 오름차순 정렬) 후 전체 이력으로 지표 계산, **표본 날짜만** 선택 기간으로 제한.
 - 지원 지표: `MA(5/20/60/120)`, `RSI(14, Wilder)`, `MACD(12,26,9)`, `볼린저밴드(20,±2σ)`, `거래량 비율(20일)`, `일목균형표(9,26,52)`, `Wilder ATR(14)`.
-- 리스크·진단(`Diagnostics`): 손익비·수익팩터·기대값·장중 MAE/MFE·200일선 상승/하락 국면별 승률·52주 위치·연환산 변동성·1년 MDD·날짜 정렬 벤치마크 상대강도(`^KS11`/`^GSPC`/`BTC-USD`).
+- 리스크·진단(`Diagnostics`): 손익비·수익팩터·기대값·장중 MAE/MFE·200일선 상승/하락 국면별 승률·52주 위치·연환산 변동성·1년 MDD·날짜 정렬 벤치마크 상대강도(`^KS11`/`^GSPC`/`BTC-USD`)·대표 ETF(`SPY`/`QQQ`/`QLD`/`069500.KS`) 동일 목표 비교.
+- 시장 스크리너(`MarketScreener`): 한국 Top 30 / 나스닥 Top 30 / 즐겨찾기 병렬 스캔(`Semaphore(4)` + 캐시 0ms 재순위화), 신뢰 표본(`n≥10 && clusters≥3`) 우선 + Wilson 하한 중심 정렬, ETF 대비 우위 배지.
 - 역방향 탐색 & 대가(`StrategyOptimizer`): 앞 70% Train / 뒤 30% Test 격리 + 투자 대가 5선(미너비니·터틀 20/55·코너스 RSI(2)·와인스타인)·일목 4선 즉시 검증(손익비·MAE 포함) 및 `DailyAlertWorker` 알림 연동.
 
 ## 5. 테스트
-- `AnalyzerTest`, `DiagnosticsTest`(ATR14 파이썬 교차검증·MAE/MFE·손익비·국면·52주/MDD·RS), `PriceRepositoryTest`(v3 OHLC 캐시·검색), `StrategyOptimizerTest`(70/30·대가 5선·일목 4선·알림), `ResultFormattersTest`, `MainViewModelTest`.
+- `AnalyzerTest`, `DiagnosticsTest`, `MarketScreenerTest`, `PriceRepositoryTest`, `StrategyOptimizerTest`, `ResultFormattersTest`, `MainViewModelTest`.
 
 ## 6. 마일스톤
-M0~M8(v0.1~v0.6 완료) → M9 일목균형표·OHLC v3(v0.7 완료) → M10 고급 리스크·진단(MAE/MFE·ATR·국면·RS) + 투자 대가 5대 전략 스코어카드 + 결과 3탭(v0.8 완료)
+M0~M9(v0.1~v0.7 완료) → M10 리스크·진단 & 대가 5선 3탭(v0.8 완료) → M11 한국/나스닥 Top 30 스크리너 + SPY·QQQ·QLD ETF 비교(v0.9 완료)
