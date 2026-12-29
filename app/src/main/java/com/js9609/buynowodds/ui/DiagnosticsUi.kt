@@ -8,11 +8,13 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -20,15 +22,22 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -39,13 +48,19 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.js9609.buynowodds.data.Market
 import com.js9609.buynowodds.data.SymbolItem
+import com.js9609.buynowodds.domain.FitnessOosStatus
+import com.js9609.buynowodds.domain.FitnessVerdict
 import com.js9609.buynowodds.domain.HorizonStats
+import com.js9609.buynowodds.domain.IndicatorFitnessItem
+import com.js9609.buynowodds.domain.IndicatorFitnessReport
+import com.js9609.buynowodds.domain.IndicatorType
 import com.js9609.buynowodds.domain.RelativeStrengthPoint
 import com.js9609.buynowodds.domain.RelativeStrengthReport
 import com.js9609.buynowodds.domain.RiskMetrics
 import com.js9609.buynowodds.domain.StockDiagnostics
 import com.js9609.buynowodds.ui.ResultFormatters.formatEdgePp
 import com.js9609.buynowodds.ui.ResultFormatters.formatHorizonShort
+import com.js9609.buynowodds.ui.ResultFormatters.formatMonths
 import com.js9609.buynowodds.ui.ResultFormatters.formatPct0
 import com.js9609.buynowodds.ui.ResultFormatters.formatPct1
 import com.js9609.buynowodds.ui.ResultFormatters.formatPrice
@@ -53,6 +68,7 @@ import com.js9609.buynowodds.ui.ResultFormatters.formatSignedPct
 import com.js9609.buynowodds.ui.ResultFormatters.formatTargetPct
 import java.util.Locale
 import kotlin.math.abs
+import kotlin.math.roundToInt
 
 @Composable
 internal fun DiagnosticsTabContent(
@@ -62,6 +78,7 @@ internal fun DiagnosticsTabContent(
 ) {
     val analysis = state.analysis
     val diag = state.diagnostics
+    val fitness = state.fitnessReport
 
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
         // 1) 손익비·기대값·보유 중 흔들림(MAE/MFE)·국면별 승률 카드
@@ -105,7 +122,19 @@ internal fun DiagnosticsTabContent(
             )
         }
 
-        // 2) 종목 건강 진단: 52주 위치 · 변동성(ATR 14) · 1년 MDD · 변동성 참고 가격대
+        // 2) 종목별 지표 적합도 진단 (70/30 OOS 변별력 순위 + 1탭 적용)
+        if (fitness != null) {
+            IndicatorFitnessCard(
+                symbolName = symbol.name,
+                report = fitness,
+                selectedIndicators = state.selectedIndicators,
+                nextWiderMonths = Presets.nextWiderMonths(state.months),
+                onApplyIndicators = { inds -> vm.applyIndicators(inds, switchToTodayTab = true) },
+                onWidenPeriod = { m -> vm.selectMonths(m) },
+            )
+        }
+
+        // 3) 종목 건강 진단: 52주 위치 · 변동성(ATR 14) · 1년 MDD · 변동성 참고 가격대
         if (diag != null) {
             StockHealthCard(diag = diag, market = symbol.market)
             // 3) 시장 대비 상대강도 (RS vs 코스피 / S&P 500 / 비트코인)
@@ -777,3 +806,414 @@ private fun KpiBox(
         }
     }
 }
+
+/** Tab 1('오늘 확률') 지표 칩 아래에 띄우는 컴팩트 원탭 추천 배너. */
+@Composable
+internal fun IndicatorFitnessTeaserStrip(
+    report: IndicatorFitnessReport,
+    selectedIndicators: Set<IndicatorType>,
+    onApplyRecommended: (Set<IndicatorType>) -> Unit,
+    onOpenDiagnostics: () -> Unit,
+) {
+    val rec = report.recommendedIndicators
+    if (rec.isEmpty() && report.emptyReason != null) return
+
+    val orderedRec = IndicatorType.ordered(rec)
+    val recLabel = orderedRec.joinToString("·") { it.shortLabel }
+    val alreadyApplied = rec.isNotEmpty() && selectedIndicators == rec
+
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(10.dp),
+        color = if (rec.isNotEmpty()) {
+            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.50f)
+        } else {
+            MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)
+        },
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 10.dp, end = 4.dp, top = 2.dp, bottom = 2.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Text(
+                text = when {
+                    alreadyApplied -> "🎯 추천 지표($recLabel) 적용 중"
+                    rec.isNotEmpty() -> "🎯 이 종목 변별력 추천: $recLabel"
+                    else -> "🎯 지표 적합도: 단독 우위 지표 뚜렷하지 않음"
+                },
+                modifier = Modifier.weight(1f),
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = if (rec.isNotEmpty()) FontWeight.SemiBold else FontWeight.Medium,
+                color = if (rec.isNotEmpty()) {
+                    MaterialTheme.colorScheme.onPrimaryContainer
+                } else {
+                    MaterialTheme.colorScheme.onSurfaceVariant
+                },
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (rec.isNotEmpty() && !alreadyApplied) {
+                TextButton(
+                    onClick = { onApplyRecommended(rec) },
+                    modifier = Modifier.heightIn(min = 44.dp),
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                ) {
+                    Text("적용", fontWeight = FontWeight.ExtraBold)
+                }
+            }
+            TextButton(
+                onClick = onOpenDiagnostics,
+                modifier = Modifier.heightIn(min = 44.dp),
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+            ) {
+                Text("순위", fontWeight = FontWeight.SemiBold)
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun IndicatorFitnessCard(
+    symbolName: String,
+    report: IndicatorFitnessReport,
+    selectedIndicators: Set<IndicatorType>,
+    nextWiderMonths: Int?,
+    onApplyIndicators: (Set<IndicatorType>) -> Unit,
+    onWidenPeriod: (Int) -> Unit,
+) {
+    val oddsColors = LocalOddsColors.current
+    var showAll by remember(symbolName, report.months, report.horizonDays, report.targetPct) {
+        mutableStateOf(false)
+    }
+
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "🎯 이 종목에 잘 맞았던 지표 순위",
+                    modifier = Modifier.weight(1f),
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = "${formatHorizonShort(report.horizonDays)} · ${formatTargetPct(report.targetPct)}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+
+            if (report.emptyReason != null || report.items.isEmpty()) {
+                Text(
+                    text = report.emptyReason ?: "지표별 적합도를 계산할 데이터가 부족해요.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                if (nextWiderMonths != null) {
+                    OutlinedButton(
+                        onClick = { onWidenPeriod(nextWiderMonths) },
+                        modifier = Modifier.heightIn(min = 44.dp),
+                    ) {
+                        Text("${formatMonths(nextWiderMonths)}로 기간 넓혀서 진단")
+                    }
+                }
+                return@Column
+            }
+
+            if (report.trainStart != null && report.trainEnd != null && report.testStart != null && report.testEnd != null) {
+                Text(
+                    text = "앞 70% 학습(${report.trainStart}~${report.trainEnd}) → 최근 30% 검증(${report.testStart}~${report.testEnd}) · 평소 ${formatPct1(report.overallBaselineProb * 100.0)}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+
+            val rec = report.recommendedIndicators
+            val orderedRec = IndicatorType.ordered(rec)
+            val recLabel = orderedRec.joinToString(" · ") { it.shortLabel }
+            val alreadyApplied = rec.isNotEmpty() && selectedIndicators == rec
+
+            if (rec.isNotEmpty()) {
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(10.dp),
+                    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            text = "${symbolName} 추천 지표: $recLabel",
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                        )
+                        Text(
+                            text = "과거 구간별 승률 변별력과 최근 30% 미관측 검증을 함께 통과한 상위 지표예요.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f),
+                        )
+                        if (alreadyApplied) {
+                            OutlinedButton(
+                                onClick = { onApplyIndicators(rec) },
+                                modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp),
+                            ) {
+                                Text("✓ 추천 지표($recLabel) 적용 중 · 오늘 확률 보기", fontWeight = FontWeight.SemiBold)
+                            }
+                        } else {
+                            Button(
+                                onClick = { onApplyIndicators(rec) },
+                                modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp),
+                            ) {
+                                Text("추천 지표($recLabel)로 오늘 확률 보기", fontWeight = FontWeight.Bold)
+                            }
+                        }
+                    }
+                }
+            } else {
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(10.dp),
+                    color = oddsColors.warningContainer,
+                ) {
+                    Text(
+                        text = "최근 30% 실전 검증까지 일관된 변별력을 보인 지표가 뚜렷하지 않아요. 지표 단독보다 아래 종목 건강·상대강도·ETF 비교를 함께 참고해 보세요.",
+                        modifier = Modifier.padding(10.dp),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = oddsColors.warning,
+                    )
+                }
+            }
+
+            val visibleItems = if (showAll || report.items.size <= 3) report.items else report.items.take(3)
+            visibleItems.forEachIndexed { idx, item ->
+                IndicatorFitnessRow(
+                    rank = idx + 1,
+                    item = item,
+                    isAppliedAlone = selectedIndicators == setOf(item.indicator),
+                    onApplyAlone = { onApplyIndicators(setOf(item.indicator)) },
+                )
+            }
+
+            if (report.items.size > 3) {
+                OutlinedButton(
+                    onClick = { showAll = !showAll },
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp),
+                ) {
+                    Text(
+                        text = if (showAll) "상위 3개만 보기" else "나머지 ${report.items.size - 3}개 지표 더 보기 (4~${report.items.size}위)",
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+            }
+
+            Text(
+                text = "※ 과거 구간별 승률 차이를 앞 70% 학습·최근 30% 검증으로 나눈 통계이며, 시장 국면이 바뀌면 잘 맞던 지표도 달라질 수 있어요.",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun IndicatorFitnessRow(
+    rank: Int,
+    item: IndicatorFitnessItem,
+    isAppliedAlone: Boolean,
+    onApplyAlone: () -> Unit,
+) {
+    val oddsColors = LocalOddsColors.current
+    val (verdictBg, verdictFg) = when (item.verdict) {
+        FitnessVerdict.STRONG -> oddsColors.positiveContainer to oddsColors.positive
+        FitnessVerdict.MODERATE -> MaterialTheme.colorScheme.primaryContainer to MaterialTheme.colorScheme.onPrimaryContainer
+        FitnessVerdict.WEAK -> oddsColors.neutralContainer to oddsColors.neutral
+        FitnessVerdict.INSUFFICIENT, FitnessVerdict.UNAVAILABLE ->
+            MaterialTheme.colorScheme.surfaceVariant to MaterialTheme.colorScheme.onSurfaceVariant
+    }
+    val barColor = when (item.verdict) {
+        FitnessVerdict.STRONG -> oddsColors.positive
+        FitnessVerdict.MODERATE -> MaterialTheme.colorScheme.primary
+        else -> MaterialTheme.colorScheme.outline
+    }
+
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(10.dp),
+        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+        border = if (item.verdict == FitnessVerdict.STRONG) {
+            BorderStroke(1.dp, oddsColors.positive.copy(alpha = 0.45f))
+        } else null,
+    ) {
+        Column(
+            modifier = Modifier.padding(10.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(6.dp),
+                    color = MaterialTheme.colorScheme.surface,
+                ) {
+                    Text(
+                        text = "${rank}위",
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Bold,
+                    )
+                }
+                Text(
+                    text = item.indicator.shortLabel,
+                    modifier = Modifier.weight(1f),
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Surface(shape = RoundedCornerShape(6.dp), color = verdictBg) {
+                    Text(
+                        text = item.verdict.label,
+                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = verdictFg,
+                    )
+                }
+                Text(
+                    text = if (item.verdict == FitnessVerdict.INSUFFICIENT || item.verdict == FitnessVerdict.UNAVAILABLE) {
+                        "-"
+                    } else {
+                        "${item.score}점"
+                    },
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.ExtraBold,
+                    color = barColor,
+                )
+            }
+
+            if (item.verdict != FitnessVerdict.INSUFFICIENT && item.verdict != FitnessVerdict.UNAVAILABLE) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(6.dp)
+                        .clip(RoundedCornerShape(3.dp))
+                        .background(MaterialTheme.colorScheme.outline.copy(alpha = 0.22f)),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth((item.score / 100f).coerceIn(0.03f, 1f))
+                            .fillMaxHeight()
+                            .clip(RoundedCornerShape(3.dp))
+                            .background(barColor),
+                    )
+                }
+            }
+
+            val best = item.bestBucket
+            val worst = item.worstBucket
+            if (best != null && worst != null) {
+                val spreadPp = (item.trainSpread * 100.0).roundToInt()
+                Text(
+                    text = "앞 70%: 유리 '${best.label}' ${formatPct0(best.hitProb * 100.0)}(${best.n}일) vs 불리 '${worst.label}' ${formatPct0(worst.hitProb * 100.0)}(${worst.n}일) · +${spreadPp}%p",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+                val oosLine = when (item.oosStatus) {
+                    FitnessOosStatus.INSUFFICIENT_TEST, FitnessOosStatus.NONE ->
+                        "최근 30% 검증: 유리 구간 ${item.testBestN}일 (${item.oosStatus.label})"
+                    else -> {
+                        val tp = item.testBestProb?.let { formatPct0(it * 100.0) } ?: "-"
+                        val te = item.testBestEdge?.let { formatEdgePp(it * 100.0) } ?: "-"
+                        "최근 30% 검증: 유리 구간 $tp (평소 대비 $te, ${item.testBestN}일) · ${item.oosStatus.label}"
+                    }
+                }
+                val oosColor = when (item.oosStatus) {
+                    FitnessOosStatus.CONFIRMED -> oddsColors.positive
+                    FitnessOosStatus.FAILED -> oddsColors.negative
+                    else -> MaterialTheme.colorScheme.onSurfaceVariant
+                }
+                Text(
+                    text = oosLine,
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = if (item.oosStatus == FitnessOosStatus.CONFIRMED || item.oosStatus == FitnessOosStatus.FAILED) {
+                        FontWeight.SemiBold
+                    } else FontWeight.Normal,
+                    color = oosColor,
+                )
+            }
+
+            Text(
+                text = item.summaryReason,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                val todayLabel = item.todayBucketLabel
+                Box(
+                    modifier = Modifier.weight(1f),
+                    contentAlignment = Alignment.CenterStart,
+                ) {
+                    if (todayLabel != null) {
+                        val (tBg, tFg, tSuffix) = when {
+                            item.todayMatchesBest -> Triple(oddsColors.positiveContainer, oddsColors.positive, " · 유리 구간 ✓")
+                            item.todayMatchesWorst -> Triple(oddsColors.negativeContainer, oddsColors.negative, " · 불리 구간")
+                            else -> Triple(MaterialTheme.colorScheme.surface, MaterialTheme.colorScheme.onSurfaceVariant, "")
+                        }
+                        Surface(shape = RoundedCornerShape(6.dp), color = tBg) {
+                            Text(
+                                text = "오늘 '$todayLabel'$tSuffix",
+                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = if (item.todayMatchesBest || item.todayMatchesWorst) FontWeight.Bold else FontWeight.Medium,
+                                color = tFg,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
+
+                if (item.canApplyToday) {
+                    TextButton(
+                        onClick = onApplyAlone,
+                        modifier = Modifier.heightIn(min = 44.dp),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                    ) {
+                        Text(
+                            text = if (isAppliedAlone) "단독 적용 중 ✓" else "이 지표만 보기",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+

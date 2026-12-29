@@ -23,6 +23,7 @@ import com.js9609.buynowodds.data.UserPrefs
 import com.js9609.buynowodds.data.UserPrefsStore
 import com.js9609.buynowodds.domain.Analyzer
 import com.js9609.buynowodds.domain.Candle
+import com.js9609.buynowodds.domain.IndicatorFitness
 import com.js9609.buynowodds.domain.IndicatorType
 import com.js9609.buynowodds.domain.InsufficientDataException
 import com.js9609.buynowodds.domain.MarketScreener
@@ -306,6 +307,7 @@ class MainViewModel(
             it.copy(
                 resultTab = ResultTab.TODAY,
                 diagnostics = null,
+                fitnessReport = null,
                 loadingBenchmark = false,
                 diagnosticsHorizonDays = null,
                 etfBenchmarks = emptyList(),
@@ -693,6 +695,31 @@ class MainViewModel(
         }
     }
 
+    /** 종목별 지표 적합도 진단의 추천 조합(또는 개별 지표)을 1탭으로 적용하고 즉시 재분석한다. */
+    fun applyIndicators(indicators: Set<IndicatorType>, switchToTodayTab: Boolean = true) {
+        val ordered = IndicatorType.ordered(indicators)
+        if (ordered.isEmpty()) return
+        val nextSet = ordered.toSet()
+        userChangedIndicators = true
+        _state.update { cur ->
+            cur.copy(
+                selectedIndicators = nextSet,
+                indicatorHint = null,
+                errorMessage = null,
+                errorKind = null,
+                resultTab = if (switchToTodayTab && cur.step == Step.RESULT) ResultTab.TODAY else cur.resultTab,
+                analysis = if (cur.step == Step.RESULT) cur.analysis else null,
+            )
+        }
+        persistPrefs()
+        if (_state.value.step == Step.RESULT) {
+            recomputeFromHistory()
+        }
+        if (_state.value.showScreenerSheet && !_state.value.screenerScanning) {
+            recomputeScreenerFromCache()
+        }
+    }
+
     /** Step 2 → Step 3 */
     fun calculate() {
         val cur = _state.value
@@ -796,7 +823,24 @@ class MainViewModel(
     }
 
     fun selectDiagnosticsHorizon(days: Int) {
-        _state.update { it.copy(diagnosticsHorizonDays = days) }
+        if (days !in Analyzer.MIN_HORIZON_DAYS..Analyzer.MAX_HORIZON_DAYS) return
+        val cur = _state.value
+        val updatedFitness = cur.history?.let { hist ->
+            runCatching {
+                IndicatorFitness.evaluate(
+                    rawCandles = hist.candles,
+                    months = cur.months,
+                    horizonDays = days,
+                    targetPct = cur.targetPct,
+                )
+            }.getOrNull()
+        }
+        _state.update {
+            it.copy(
+                diagnosticsHorizonDays = days,
+                fitnessReport = updatedFitness ?: it.fitnessReport,
+            )
+        }
         if (_state.value.step == Step.RESULT && _state.value.resultTab == ResultTab.DIAGNOSTICS) {
             ensureEtfBenchmarksForDiagnostics()
         }
@@ -1342,7 +1386,15 @@ class MainViewModel(
         val token = CancelToken()
         fetchToken = token
         val normKey = SymbolCatalog.normalizeSymbol(symbol)
-        _state.update { it.copy(loadingHistory = true, errorMessage = null, errorKind = null, optimizationReport = null) }
+        _state.update {
+            it.copy(
+                loadingHistory = true,
+                errorMessage = null,
+                errorKind = null,
+                optimizationReport = null,
+                fitnessReport = null,
+            )
+        }
         fetchJob = viewModelScope.launch {
             try {
                 val result = withContext(ioDispatcher) {
@@ -1370,6 +1422,7 @@ class MainViewModel(
                         loadingHistory = false,
                         history = null,
                         analysis = null,
+                        fitnessReport = null,
                         optimizationReport = null,
                         errorMessage = e.message,
                         errorKind = ErrorKind.NETWORK,
@@ -1382,6 +1435,7 @@ class MainViewModel(
                         loadingHistory = false,
                         history = null,
                         analysis = null,
+                        fitnessReport = null,
                         optimizationReport = null,
                         errorMessage = "데이터 처리 중 오류가 발생했어요: ${e.message ?: "알 수 없는 오류"}",
                         errorKind = ErrorKind.NETWORK,
@@ -1406,6 +1460,28 @@ class MainViewModel(
             )
         }.getOrNull()
 
+        val diagH = cur.diagnosticsHorizonDays?.takeIf { d -> d in cur.selectedHorizons }
+            ?: cur.selectedHorizons.lastOrNull()
+            ?: Analyzer.MONTH
+        val existingFit = cur.fitnessReport
+        val canReuseFitness = overrideHistory == null &&
+            existingFit != null &&
+            existingFit.months == cur.months &&
+            existingFit.horizonDays == diagH &&
+            abs(existingFit.targetPct - cur.targetPct) < 1e-6
+        val fitnessReport = if (canReuseFitness) {
+            existingFit
+        } else {
+            runCatching {
+                IndicatorFitness.evaluate(
+                    rawCandles = hist.candles,
+                    months = cur.months,
+                    horizonDays = diagH,
+                    targetPct = cur.targetPct,
+                )
+            }.getOrNull()
+        }
+
         try {
             val analysis = Analyzer.analyze(
                 rawCandles = hist.candles,
@@ -1415,11 +1491,10 @@ class MainViewModel(
                 indicators = cur.selectedIndicators,
             )
             _state.update {
-                val diagH = it.diagnosticsHorizonDays?.takeIf { d -> d in it.selectedHorizons }
-                    ?: it.selectedHorizons.lastOrNull()
                 it.copy(
                     analysis = analysis,
                     diagnostics = diagnostics,
+                    fitnessReport = fitnessReport,
                     diagnosticsHorizonDays = diagH,
                     errorMessage = null,
                     errorKind = null,
@@ -1435,6 +1510,8 @@ class MainViewModel(
                 it.copy(
                     analysis = null,
                     diagnostics = diagnostics,
+                    fitnessReport = fitnessReport,
+                    diagnosticsHorizonDays = diagH,
                     errorMessage = e.message,
                     errorKind = kind,
                 )
@@ -1444,6 +1521,8 @@ class MainViewModel(
                 it.copy(
                     analysis = null,
                     diagnostics = diagnostics,
+                    fitnessReport = fitnessReport,
+                    diagnosticsHorizonDays = diagH,
                     errorMessage = "분석 계산 중 오류가 발생했어요: ${e.message ?: "알 수 없는 오류"}",
                     errorKind = ErrorKind.NETWORK,
                 )

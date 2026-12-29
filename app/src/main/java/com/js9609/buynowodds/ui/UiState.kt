@@ -9,6 +9,7 @@ import com.js9609.buynowodds.data.SymbolItem
 import com.js9609.buynowodds.domain.Analysis
 import com.js9609.buynowodds.domain.Analyzer
 import com.js9609.buynowodds.domain.EtfBenchmarkStat
+import com.js9609.buynowodds.domain.IndicatorFitnessReport
 import com.js9609.buynowodds.domain.IndicatorType
 import com.js9609.buynowodds.domain.OptimizationReport
 import com.js9609.buynowodds.domain.ScreenerReport
@@ -75,6 +76,7 @@ data class UiState(
     val history: FetchResult? = null,
     val analysis: Analysis? = null,
     val diagnostics: StockDiagnostics? = null,
+    val fitnessReport: IndicatorFitnessReport? = null,
     val loadingBenchmark: Boolean = false,
     val diagnosticsHorizonDays: Int? = null,
     val etfBenchmarks: List<EtfBenchmarkStat> = emptyList(),

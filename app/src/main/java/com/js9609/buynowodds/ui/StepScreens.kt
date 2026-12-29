@@ -1467,6 +1467,15 @@ private fun ResultScreen(state: UiState, vm: MainViewModel) {
         }
 
         if (state.resultTab == ResultTab.TODAY) {
+            state.fitnessReport?.let { fitness ->
+                IndicatorFitnessTeaserStrip(
+                    report = fitness,
+                    selectedIndicators = state.selectedIndicators,
+                    onApplyRecommended = { inds -> vm.applyIndicators(inds, switchToTodayTab = true) },
+                    onOpenDiagnostics = { vm.selectResultTab(ResultTab.DIAGNOSTICS) },
+                )
+            }
+
             state.indicatorHint?.let { hint ->
                 Text(
                     text = hint,

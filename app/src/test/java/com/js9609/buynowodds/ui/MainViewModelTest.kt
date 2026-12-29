@@ -639,4 +639,47 @@ class MainViewModelTest {
         assertEquals("NVDA", vm.state.value.selectedSymbol?.symbol)
         assertEquals(callsAfterScan, httpCalls)
     }
+
+    @Test fun indicatorFitnessComputedAndApplyIndicatorsSwitchesTabAndPersists() = runTest(testDispatcher) {
+        val http = object : HttpClient {
+            override fun get(url: String, cancelToken: CancelToken?): String = yahooSeriesJson(days = 420)
+        }
+        val prefsStore = UserPrefsStore(tempFolder.newFile("fitness_prefs.json"))
+        val vm = MainViewModel(
+            repository = PriceRepository(http),
+            prefsStore = prefsStore,
+            ioDispatcher = testDispatcher,
+            computeDispatcher = testDispatcher,
+            searchDebounceMs = 0L,
+        )
+        advanceUntilIdle()
+
+        vm.selectSymbol(SymbolItem("AAPL", "애플", Market.US), openResultImmediately = true)
+        advanceUntilIdle()
+        assertEquals(Step.RESULT, vm.state.value.step)
+
+        val fit = vm.state.value.fitnessReport
+        assertNotNull(fit)
+        assertEquals(6, fit!!.items.size)
+        assertEquals(21, fit.horizonDays)
+
+        // 진단 탭으로 이동해 시점을 5거래일로 변경하면 적합도 리포트도 5거래일로 동기화
+        vm.selectResultTab(ResultTab.DIAGNOSTICS)
+        vm.selectDiagnosticsHorizon(5)
+        advanceUntilIdle()
+        assertEquals(5, vm.state.value.fitnessReport!!.horizonDays)
+
+        // 1탭 지표 적용 시 오늘 확률 탭으로 복귀 + 지표/분석 갱신 + prefs 저장
+        val targetSet = setOf(
+            com.js9609.buynowodds.domain.IndicatorType.ICHIMOKU,
+            com.js9609.buynowodds.domain.IndicatorType.RSI,
+        )
+        vm.applyIndicators(targetSet, switchToTodayTab = true)
+        advanceUntilIdle()
+        assertEquals(ResultTab.TODAY, vm.state.value.resultTab)
+        assertEquals(targetSet, vm.state.value.selectedIndicators)
+        assertEquals(targetSet, vm.state.value.analysis!!.indicators)
+        assertEquals(targetSet, prefsStore.load().indicators)
+    }
 }
+
