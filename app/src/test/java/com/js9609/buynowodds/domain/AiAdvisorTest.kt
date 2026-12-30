@@ -121,9 +121,9 @@ class AiAdvisorTest {
         assertEquals(2, opinion.positives.size)
         assertEquals(1, opinion.risks.size)
 
-        val peers = client.suggestSimilarPeers(
+        val (_, peers) = client.suggestSimilarPeers(
             apiKey = "AIzaKeyHeaderOnly9999",
-            model = "gemini-2.5-flash",
+            model = "gemini-3.5-flash-lite",
             symbol = SymbolItem("005930.KS", "삼성전자", Market.KR),
         )
         assertEquals("메모리·파운드리 반도체 제조 기업", peers.businessSummary)
@@ -135,13 +135,65 @@ class AiAdvisorTest {
     }
 
     @Test
+    fun liveModelDiscoveryAndAuto404FallbackSwitchesToWorkingModel() {
+        val fakeHttp = object : GeminiHttpClient {
+            override fun getJson(url: String, apiKey: String, cancelToken: CancelToken?): GeminiHttpResponse {
+                val modelsJson = """
+                    {
+                      "models": [
+                        {"name": "models/gemini-embedding-2", "displayName": "Embedding", "supportedGenerationMethods": ["embedContent"]},
+                        {"name": "models/gemini-3-pro-image", "displayName": "Image", "supportedGenerationMethods": ["generateContent"]},
+                        {"name": "models/gemini-4-carbon", "displayName": "Gemini 4 Carbon", "supportedGenerationMethods": ["generateContent"]},
+                        {"name": "models/gemini-3.5-flash-lite", "displayName": "Gemini 3.5 Flash-Lite", "supportedGenerationMethods": ["generateContent"]}
+                      ]
+                    }
+                """.trimIndent()
+                return GeminiHttpResponse(200, modelsJson)
+            }
+
+            override fun postJson(
+                url: String,
+                apiKey: String,
+                jsonBody: String,
+                cancelToken: CancelToken?,
+            ): GeminiHttpResponse {
+                // 종료된 2.5-flash 요청은 404, 자동 폴백된 3.5-flash-lite 요청은 200 반환
+                if (url.contains("gemini-2.5-flash")) {
+                    return GeminiHttpResponse(404, """{"error":{"message":"Model not found"}}""")
+                }
+                val resp = JSONObject().put(
+                    "candidates",
+                    org.json.JSONArray().put(
+                        JSONObject().put(
+                            "content",
+                            JSONObject().put(
+                                "parts",
+                                org.json.JSONArray().put(JSONObject().put("text", """{"status":"ok"}""")),
+                            ),
+                        ),
+                    ),
+                ).toString()
+                return GeminiHttpResponse(200, resp)
+            }
+        }
+
+        val client = GeminiClient(fakeHttp)
+        val res = client.testConnectionWithDiscovery("AIzaValidKey12345", "gemini-2.5-flash")
+        assertTrue("Should auto-switch from 404 deprecated model", res.autoSwitched)
+        assertEquals("gemini-3.5-flash-lite", res.resolvedModel)
+        assertEquals(2, res.availableModels.size)
+        assertEquals("gemini-3.5-flash-lite", res.availableModels[0].id)
+        assertEquals("gemini-4-carbon", res.availableModels[1].id)
+    }
+
+    @Test
     fun geminiClientMapsAuthAndRateLimitErrorsToHelpfulKoreanMessages() {
         val fake401 = object : GeminiHttpClient {
             override fun postJson(url: String, apiKey: String, jsonBody: String, cancelToken: CancelToken?) =
                 GeminiHttpResponse(403, """{"error":{"message":"API key not valid"}}""")
         }
         try {
-            GeminiClient(fake401).testConnection("bad-key", "gemini-2.5-flash")
+            GeminiClient(fake401).testConnection("bad-key", "gemini-3.5-flash-lite")
             fail("Expected GeminiException")
         } catch (e: GeminiException) {
             assertEquals(403, e.httpCode)
@@ -153,7 +205,7 @@ class AiAdvisorTest {
                 GeminiHttpResponse(429, """{"error":{"message":"Resource exhausted"}}""")
         }
         try {
-            GeminiClient(fake429).testConnection("ok-key", "gemini-2.5-flash")
+            GeminiClient(fake429).testConnection("ok-key", "gemini-3.5-flash-lite")
             fail("Expected GeminiException")
         } catch (e: GeminiException) {
             assertEquals(429, e.httpCode)

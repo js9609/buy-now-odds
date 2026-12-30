@@ -1830,6 +1830,67 @@ class MainViewModel(
         saveGeminiSettings(apiKey = "", model = curModel)
     }
 
+    fun fetchAvailableGeminiModels(apiKey: String = _state.value.geminiSettings.apiKey) {
+        val cleanKey = apiKey.trim()
+        if (cleanKey.isEmpty()) {
+            _state.update {
+                it.copy(
+                    loadingGeminiModels = false,
+                    geminiTestMessage = "먼저 Gemini API 키를 입력해 주세요.",
+                    geminiTestSuccess = false,
+                )
+            }
+            return
+        }
+        cancelTokenOffMain(geminiTestToken)
+        geminiTestJob?.cancel()
+        val token = CancelToken()
+        geminiTestToken = token
+        _state.update { it.copy(loadingGeminiModels = true) }
+        geminiTestJob = viewModelScope.launch {
+            try {
+                val models = withContext(ioDispatcher) {
+                    geminiClient.listAvailableModels(apiKey = cleanKey, cancelToken = token)
+                }
+                if (token.isCancelled) return@launch
+                _state.update { cur ->
+                    val msg = if (models.isNotEmpty()) {
+                        "내 키로 사용 가능한 모델 ${models.size}개를 불러왔어요."
+                    } else {
+                        "호출 가능한 텍스트 모델을 찾지 못했어요. API 키 권한을 확인해 주세요."
+                    }
+                    cur.copy(
+                        loadingGeminiModels = false,
+                        availableGeminiModels = models,
+                        geminiTestMessage = msg,
+                        geminiTestSuccess = models.isNotEmpty(),
+                    )
+                }
+            } catch (e: CancellationException) {
+                cancelTokenOffMain(token)
+                throw e
+            } catch (_: RequestCancelledException) {
+                _state.update { it.copy(loadingGeminiModels = false) }
+            } catch (e: GeminiException) {
+                _state.update {
+                    it.copy(
+                        loadingGeminiModels = false,
+                        geminiTestMessage = e.message,
+                        geminiTestSuccess = false,
+                    )
+                }
+            } catch (e: Exception) {
+                _state.update {
+                    it.copy(
+                        loadingGeminiModels = false,
+                        geminiTestMessage = "모델 목록 조회 중 오류가 발생했어요: ${e.message ?: "알 수 없는 오류"}",
+                        geminiTestSuccess = false,
+                    )
+                }
+            }
+        }
+    }
+
     fun testGeminiConnection(apiKey: String, model: String) {
         val cleanKey = apiKey.trim()
         val cleanModel = model.trim().ifBlank { com.js9609.buynowodds.data.GeminiModels.DEFAULT_MODEL }
@@ -1850,18 +1911,23 @@ class MainViewModel(
         _state.update { it.copy(testingGeminiKey = true, geminiTestMessage = null, geminiTestSuccess = null) }
         geminiTestJob = viewModelScope.launch {
             try {
-                val msg = withContext(ioDispatcher) {
-                    geminiClient.testConnection(apiKey = cleanKey, model = cleanModel, cancelToken = token)
+                val res = withContext(ioDispatcher) {
+                    geminiClient.testConnectionWithDiscovery(
+                        apiKey = cleanKey,
+                        preferredModel = cleanModel,
+                        cancelToken = token,
+                    )
                 }
                 if (token.isCancelled) return@launch
-                // 연결 테스트 성공 시 입력한 키·모델도 자동 저장해 재입력 번거로움 제거
-                val clean = GeminiSettings(apiKey = cleanKey, model = cleanModel)
+                // 연결 테스트 성공 시(404 자동 폴백 포함) 실제 동작한 키·모델을 자동 저장한다.
+                val clean = GeminiSettings(apiKey = cleanKey, model = res.resolvedModel)
                 userChangedGeminiSettings = true
-                _state.update {
-                    it.copy(
+                _state.update { cur ->
+                    cur.copy(
                         geminiSettings = clean,
                         testingGeminiKey = false,
-                        geminiTestMessage = msg,
+                        availableGeminiModels = res.availableModels.ifEmpty { cur.availableGeminiModels },
+                        geminiTestMessage = res.message,
                         geminiTestSuccess = true,
                         aiOpinionError = null,
                         peerComparisonError = null,
@@ -1908,15 +1974,16 @@ class MainViewModel(
 
         val model = cur.geminiSettings.model
         val apiKey = cur.geminiSettings.apiKey
-        val cacheKey = buildString {
+        val cacheKeyPrefix = buildString {
             append(SymbolCatalog.normalizeSymbol(sym.symbol))
             append('|').append(analysis.asOf)
             append('|').append(analysis.months)
             append('|').append(formatCleanDouble(analysis.targetPct))
             append('|').append(analysis.horizons.joinToString(",") { it.horizonDays.toString() })
             append('|').append(IndicatorType.ordered(analysis.indicators).joinToString(",") { it.name })
-            append('|').append(model)
+            append('|')
         }
+        val cacheKey = cacheKeyPrefix + model
         if (!forceRefresh) {
             aiOpinionCache[cacheKey]?.let { cached ->
                 _state.update { it.copy(aiOpinion = cached, aiOpinionError = null, loadingAiOpinion = false) }
@@ -1953,13 +2020,28 @@ class MainViewModel(
                     )
                 }
                 if (seq != aiOpinionSeq) return@launch
-                aiOpinionCache[cacheKey] = opinion
-                _state.update {
-                    it.copy(
-                        loadingAiOpinion = false,
-                        aiOpinion = opinion,
-                        aiOpinionError = null,
-                    )
+                aiOpinionCache[cacheKeyPrefix + opinion.model] = opinion
+                val switched = opinion.model != model
+                if (switched) {
+                    val updatedSettings = GeminiSettings(apiKey = apiKey, model = opinion.model)
+                    userChangedGeminiSettings = true
+                    _state.update {
+                        it.copy(
+                            geminiSettings = updatedSettings,
+                            loadingAiOpinion = false,
+                            aiOpinion = opinion,
+                            aiOpinionError = null,
+                        )
+                    }
+                    persistGeminiSettings(updatedSettings)
+                } else {
+                    _state.update {
+                        it.copy(
+                            loadingAiOpinion = false,
+                            aiOpinion = opinion,
+                            aiOpinionError = null,
+                        )
+                    }
                 }
             } catch (e: CancellationException) {
                 cancelTokenOffMain(token)
@@ -2025,7 +2107,7 @@ class MainViewModel(
 
         peerJob = viewModelScope.launch {
             try {
-                val suggestion = withContext(ioDispatcher) {
+                val (usedModel, suggestion) = withContext(ioDispatcher) {
                     geminiClient.suggestSimilarPeers(
                         apiKey = apiKey,
                         model = model,
@@ -2034,6 +2116,12 @@ class MainViewModel(
                     )
                 }
                 if (seq != peerSeq) return@launch
+                if (usedModel != model) {
+                    val updatedSettings = GeminiSettings(apiKey = apiKey, model = usedModel)
+                    userChangedGeminiSettings = true
+                    _state.update { it.copy(geminiSettings = updatedSettings) }
+                    persistGeminiSettings(updatedSettings)
+                }
                 if (suggestion.peers.isEmpty()) {
                     _state.update {
                         it.copy(
@@ -2079,9 +2167,9 @@ class MainViewModel(
                     suggestion = suggestion,
                     verifiedPeers = verified.map { it.first to it.second.first },
                     failedPeers = failed,
-                    model = model,
+                    model = usedModel,
                 )
-                aiPeerCache[peerCacheKey] = cachedSet
+                aiPeerCache["$normSym|$usedModel"] = cachedSet
 
                 val latest = _state.value
                 val latestH = latest.diagnosticsHorizonDays?.takeIf { it in latest.selectedHorizons }
@@ -2092,7 +2180,7 @@ class MainViewModel(
                         targetSymbol = sym,
                         targetCandles = hist.candles,
                         businessSummary = suggestion.businessSummary,
-                        model = model,
+                        model = usedModel,
                         verifiedPeers = verified,
                         failedPeers = failed,
                         months = latest.months,

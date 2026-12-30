@@ -240,46 +240,89 @@ internal fun SettingsOverlayScreen(
             }
         }
 
-        // 2) 모델 선택 카드
+        // 2) 모델 선택 카드 (실시간 조회 + 프리셋 + 직접 입력)
         Card(
             modifier = Modifier.fillMaxWidth(),
             elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
         ) {
+            val modelList = remember(state.availableGeminiModels) {
+                if (state.availableGeminiModels.isNotEmpty()) state.availableGeminiModels else GeminiModels.presets
+            }
+            var showCustomModel by remember { mutableStateOf(false) }
             Column(
                 modifier = Modifier.padding(14.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Text(
-                    text = "사용할 Gemini 모델",
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.Bold,
-                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = if (state.availableGeminiModels.isNotEmpty()) {
+                            "사용 가능한 모델 (실시간 ${state.availableGeminiModels.size}개)"
+                        } else {
+                            "사용할 Gemini 모델"
+                        },
+                        modifier = Modifier.weight(1f),
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    TextButton(
+                        onClick = { vm.fetchAvailableGeminiModels(apiKeyInput) },
+                        enabled = !state.loadingGeminiModels && apiKeyInput.trim().isNotEmpty(),
+                        modifier = Modifier.heightIn(min = 44.dp),
+                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
+                    ) {
+                        if (state.loadingGeminiModels) {
+                            CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
+                        } else {
+                            Text("내 키 모델 불러오기", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    GeminiModels.presets.forEach { opt ->
+                    modelList.forEach { opt ->
                         val active = selectedModel == opt.id
                         FilterChip(
                             selected = active,
                             onClick = {
                                 selectedModel = opt.id
-                                if (state.geminiSettings.hasApiKey) {
+                                if (apiKeyInput.trim().isNotEmpty()) {
                                     vm.saveGeminiSettings(apiKeyInput, opt.id)
                                 }
                             },
                             label = { Text(opt.label) },
                         )
                     }
-                }
-                val activeNote = GeminiModels.presets.firstOrNull { it.id == selectedModel }?.note
-                if (activeNote != null) {
-                    Text(
-                        text = "$selectedModel · $activeNote",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    FilterChip(
+                        selected = showCustomModel,
+                        onClick = { showCustomModel = !showCustomModel },
+                        label = { Text("+ 직접 입력") },
                     )
                 }
+                if (showCustomModel) {
+                    OutlinedTextField(
+                        value = selectedModel,
+                        onValueChange = { selectedModel = it.trim() },
+                        modifier = Modifier.fillMaxWidth(),
+                        singleLine = true,
+                        label = { Text("모델 ID 직접 입력") },
+                        placeholder = { Text("예: gemini-3.5-flash-lite, gemini-helium") },
+                    )
+                }
+                val activeNote = modelList.firstOrNull { it.id == selectedModel }?.note
+                Text(
+                    text = if (activeNote != null && activeNote != selectedModel) "$selectedModel · $activeNote"
+                    else "선택된 모델 ID: $selectedModel (404 시 연결 테스트가 사용 가능한 모델로 자동 전환해 드려요)",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
             }
         }
 

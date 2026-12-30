@@ -2,6 +2,7 @@ package com.js9609.buynowodds.ui
 
 import com.js9609.buynowodds.data.AlertRule
 import com.js9609.buynowodds.data.FetchResult
+import com.js9609.buynowodds.data.GeminiModelOption
 import com.js9609.buynowodds.data.GeminiSettings
 import com.js9609.buynowodds.data.Market
 import com.js9609.buynowodds.data.ScreenerUniverse
@@ -120,6 +121,8 @@ data class UiState(
     val testingGeminiKey: Boolean = false,
     val geminiTestMessage: String? = null,
     val geminiTestSuccess: Boolean? = null,
+    val loadingGeminiModels: Boolean = false,
+    val availableGeminiModels: List<GeminiModelOption> = emptyList(),
     val loadingAiOpinion: Boolean = false,
     val aiOpinion: AiStockOpinion? = null,
     val aiOpinionError: String? = null,

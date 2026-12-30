@@ -10,12 +10,14 @@ data class GeminiModelOption(
 )
 
 object GeminiModels {
-    const val DEFAULT_MODEL = "gemini-2.5-flash"
+    const val DEFAULT_MODEL = "gemini-3.5-flash-lite"
 
     val presets: List<GeminiModelOption> = listOf(
-        GeminiModelOption("gemini-2.5-flash", "Gemini 2.5 Flash", "추천 · 빠르고 가성비 우수"),
-        GeminiModelOption("gemini-2.5-pro", "Gemini 2.5 Pro", "깊은 종합 분석"),
-        GeminiModelOption("gemini-2.0-flash", "Gemini 2.0 Flash", "가벼운 빠른 응답"),
+        GeminiModelOption("gemini-3.5-flash-lite", "Gemini 3.5 Flash-Lite", "추천 · 가장 빠르고 무료/저비용 친화적"),
+        GeminiModelOption("gemini-helium", "Gemini Helium", "범용 기본 · 빠른 속도와 높은 지능"),
+        GeminiModelOption("gemini-3.8-flash", "Gemini 3.8 Flash", "균형형 Flash 모델"),
+        GeminiModelOption("gemini-4-neon", "Gemini 4 Neon", "고성능 추론 분석"),
+        GeminiModelOption("gemini-4-carbon", "Gemini 4 Carbon", "최상위 심층 분석"),
     )
 
     fun labelFor(modelId: String): String =
