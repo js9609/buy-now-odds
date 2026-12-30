@@ -22,12 +22,13 @@
 - 입력 정제(유한 양수 가격 필터, 날짜 중복 제거 시 유효 거래량·고가·저가 보존, 오름차순 정렬) 후 전체 이력으로 지표 계산, **표본 날짜만** 선택 기간으로 제한.
 - 지원 지표: `MA(5/20/60/120)`, `RSI(14, Wilder)`, `MACD(12,26,9)`, `볼린저밴드(20,±2σ)`, `거래량 비율(20일)`, `일목균형표(9,26,52)`, `Wilder ATR(14)`.
 - 리스크·진단(`Diagnostics`): 손익비·수익팩터·기대값·장중 MAE/MFE·200일선 상승/하락 국면별 승률·52주 위치·연환산 변동성·1년 MDD·날짜 정렬 벤치마크 상대강도(`^KS11`/`^GSPC`/`BTC-USD`)·대표 ETF(`SPY`/`QQQ`/`QLD`/`069500.KS`) 동일 목표 비교.
+- 가상 보유 추적(`PositionMonitor`·`PositionStore`): 1탭 진입 스냅샷(진입가·목표·보유기간·과거 평균/최악 MAE·ATR·20/200일선·일목 구름·진입 확률) 저장 후 매일 일봉으로 목표 도달·낙폭 이탈·추세 붕괴·오늘/남은 기간 확률 변화를 점검하고 `DailyAlertWorker`로 푸시 알림 발송(중복 발송 억제).
 - 지표 적합도 진단(`IndicatorFitness`): 종목·목표별 6개 지표(`MA`·`RSI`·`MACD`·`볼린저`·`거래량`·`일목균형표`)를 앞 70% Train / 최근 30% Test 격리로 채점해 구간 변별력·실전 일관성 순위(1~6위)와 상위 1~2개 추천 조합 원탭 적용 제공.
 - 시장 스크리너(`MarketScreener`): 한국 Top 30 / 나스닥 Top 30 / 즐겨찾기 병렬 스캔(`Semaphore(4)` + 캐시 0ms 재순위화), 신뢰 표본(`n≥10 && clusters≥3`) 우선 + Wilson 하한 중심 정렬, ETF 대비 우위 배지.
 - 역방향 탐색 & 대가(`StrategyOptimizer`): 앞 70% Train / 뒤 30% Test 격리 + 투자 대가 5선(미너비니·터틀 20/55·코너스 RSI(2)·와인스타인)·일목 4선 즉시 검증(손익비·MAE 포함) 및 `DailyAlertWorker` 알림 연동.
 
 ## 5. 테스트
-- `AnalyzerTest`, `DiagnosticsTest`, `IndicatorFitnessTest`, `MarketScreenerTest`, `PriceRepositoryTest`, `StrategyOptimizerTest`, `ResultFormattersTest`, `MainViewModelTest`.
+- `AnalyzerTest`, `DiagnosticsTest`, `IndicatorFitnessTest`, `MarketScreenerTest`, `PositionMonitorTest`, `PriceRepositoryTest`, `StrategyOptimizerTest`, `ResultFormattersTest`, `MainViewModelTest`.
 
 ## 6. 마일스톤
-M0~M10(v0.1~v0.8 완료) → M11 한국/나스닥 Top 30 스크리너 + SPY·QQQ·QLD ETF 비교(v0.9 완료) → M12 종목별 지표 적합도 진단 & 원탭 추천 적용(v0.10 완료)
+M0~M11(v0.1~v0.9 완료) → M12 종목별 지표 적합도 진단 & 원탭 추천 적용(v0.10 완료) → M13 가상 보유 매일 추적 · 목표/흐름 이탈 감지 · 유지 점검(v0.11 완료)
