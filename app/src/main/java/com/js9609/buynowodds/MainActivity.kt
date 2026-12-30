@@ -14,6 +14,7 @@ import com.js9609.buynowodds.alerts.AlertScheduler
 import com.js9609.buynowodds.alerts.DailyAlertWorker
 import com.js9609.buynowodds.data.AlertStore
 import com.js9609.buynowodds.data.FilePriceCache
+import com.js9609.buynowodds.data.PositionStore
 import com.js9609.buynowodds.data.PriceRepository
 import com.js9609.buynowodds.data.RecentSymbolsStore
 import com.js9609.buynowodds.data.UserPrefsStore
@@ -35,20 +36,34 @@ class MainActivity : ComponentActivity() {
         val recentStore = RecentSymbolsStore(File(filesDir, "recent_symbols.tsv"))
         val prefsStore = UserPrefsStore(File(filesDir, "user_prefs.tsv"))
         val alertStore = AlertStore(File(filesDir, DailyAlertWorker.ALERT_STORE_FILENAME))
+        val positionStore = PositionStore(File(filesDir, DailyAlertWorker.POSITION_STORE_FILENAME))
         val alertScheduler = AlertScheduler.bridge(this)
-        val factory = MainViewModel.Factory(repository, recentStore, prefsStore, alertStore, alertScheduler)
+        val factory = MainViewModel.Factory(
+            repository = repository,
+            recentStore = recentStore,
+            prefsStore = prefsStore,
+            alertStore = alertStore,
+            positionStore = positionStore,
+            alertScheduler = alertScheduler,
+        )
         val openAlertsOnLaunch = intent?.getBooleanExtra(AlertNotifier.EXTRA_OPEN_ALERTS, false) == true
+        val openPositionsOnLaunch = intent?.getBooleanExtra(AlertNotifier.EXTRA_OPEN_POSITIONS, false) == true
 
         setContent {
             BuyNowOddsTheme {
                 val vm: MainViewModel = viewModel(factory = factory)
                 val state by vm.state.collectAsStateWithLifecycle()
 
-                LaunchedEffect(openAlertsOnLaunch) {
-                    if (openAlertsOnLaunch) vm.openAlertsSheet()
+                LaunchedEffect(openAlertsOnLaunch, openPositionsOnLaunch) {
+                    when {
+                        openPositionsOnLaunch -> vm.openPositionsSheet()
+                        openAlertsOnLaunch -> vm.openAlertsSheet()
+                    }
                 }
 
-                BackHandler(enabled = state.showAlertsSheet || state.showScreenerSheet || state.step != Step.SYMBOL) {
+                BackHandler(
+                    enabled = state.showPositionsSheet || state.showAlertsSheet || state.showScreenerSheet || state.step != Step.SYMBOL,
+                ) {
                     vm.navigateBack()
                 }
                 BuyNowOddsApp(state = state, vm = vm)

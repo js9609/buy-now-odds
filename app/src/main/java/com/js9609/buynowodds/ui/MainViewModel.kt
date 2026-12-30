@@ -12,6 +12,7 @@ import com.js9609.buynowodds.data.DataFetchException
 import com.js9609.buynowodds.data.FetchResult
 import com.js9609.buynowodds.data.Market
 import com.js9609.buynowodds.data.MarketUniverses
+import com.js9609.buynowodds.data.PositionStore
 import com.js9609.buynowodds.data.PriceRepository
 import com.js9609.buynowodds.data.RecentSymbolsStore
 import com.js9609.buynowodds.data.RequestCancelledException
@@ -19,6 +20,7 @@ import com.js9609.buynowodds.data.ScreenerUniverse
 import com.js9609.buynowodds.data.SymbolCatalog
 import com.js9609.buynowodds.data.SymbolItem
 import com.js9609.buynowodds.data.TriggeredAlert
+import com.js9609.buynowodds.data.TriggeredPositionAlert
 import com.js9609.buynowodds.data.UserPrefs
 import com.js9609.buynowodds.data.UserPrefsStore
 import com.js9609.buynowodds.domain.Analyzer
@@ -27,8 +29,12 @@ import com.js9609.buynowodds.domain.IndicatorFitness
 import com.js9609.buynowodds.domain.IndicatorType
 import com.js9609.buynowodds.domain.InsufficientDataException
 import com.js9609.buynowodds.domain.MarketScreener
+import com.js9609.buynowodds.domain.PositionEvaluation
+import com.js9609.buynowodds.domain.PositionMonitor
+import com.js9609.buynowodds.domain.PositionStatus
 import com.js9609.buynowodds.domain.StrategyCandidate
 import com.js9609.buynowodds.domain.StrategyOptimizer
+import com.js9609.buynowodds.domain.TrackedPosition
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
@@ -58,6 +64,7 @@ class MainViewModel(
     private val prefsStore: UserPrefsStore? = null,
     private val alertStore: AlertStore? = null,
     private val alertScheduler: AlertScheduleBridge? = null,
+    private val positionStore: PositionStore? = null,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val computeDispatcher: CoroutineDispatcher = Dispatchers.Default,
     private val searchDebounceMs: Long = 300L,
@@ -79,6 +86,7 @@ class MainViewModel(
     private val prefsMutex = Mutex()
     private val recentMutex = Mutex()
     private val alertMutex = Mutex()
+    private val positionMutex = Mutex()
 
     private val screenerCandleCache = ConcurrentHashMap<String, List<Candle>>()
     private val screenerFetchResultCache = ConcurrentHashMap<String, FetchResult>()
@@ -97,6 +105,8 @@ class MainViewModel(
     private var screenerToken: CancelToken? = null
     private var alertCheckJob: Job? = null
     private var alertCheckToken: CancelToken? = null
+    private var positionCheckJob: Job? = null
+    private var positionCheckToken: CancelToken? = null
     private var fetchSeq = 0L
     private var recentSeq = 0L
     private var optimizeSeq = 0L
@@ -110,7 +120,9 @@ class MainViewModel(
     private var userChangedIndicators = false
     private var userChangedFavorites = false
     private var userChangedAlerts = false
+    private var userChangedPositions = false
     private val removedAlertIds = HashSet<String>()
+    private val removedPositionIds = HashSet<String>()
 
     private fun cancelTokenOffMain(token: CancelToken?) {
         if (token == null) return
@@ -130,15 +142,17 @@ class MainViewModel(
         cancelTokenOffMain(etfBenchToken)
         cancelTokenOffMain(screenerToken)
         cancelTokenOffMain(alertCheckToken)
+        cancelTokenOffMain(positionCheckToken)
         super.onCleared()
     }
 
     init {
-        if (recentStore != null || prefsStore != null || alertStore != null) {
+        if (recentStore != null || prefsStore != null || alertStore != null || positionStore != null) {
             initJob = viewModelScope.launch {
                 val loadedRecent = recentStore?.let { withContext(ioDispatcher) { it.load() } }
                 val loadedPrefs = prefsStore?.let { withContext(ioDispatcher) { it.load() } }
                 val loadedAlerts = alertStore?.let { withContext(ioDispatcher) { it.load() } }
+                val loadedPositions = positionStore?.let { withContext(ioDispatcher) { it.load() } }
                 var configApplied = false
                 _state.update { cur ->
                     var next = cur
@@ -154,6 +168,17 @@ class MainViewModel(
                                 it.id in curIds || it.id in removedAlertIds
                             }).take(20)
                             next = next.copy(alertRules = merged)
+                        }
+                    }
+                    if (loadedPositions != null) {
+                        if (!userChangedPositions) {
+                            next = next.copy(trackedPositions = loadedPositions)
+                        } else if (loadedPositions.isNotEmpty()) {
+                            val curIds = cur.trackedPositions.mapTo(HashSet()) { it.id }
+                            val merged = (cur.trackedPositions + loadedPositions.filterNot {
+                                it.id in curIds || it.id in removedPositionIds
+                            }).take(20)
+                            next = next.copy(trackedPositions = merged)
                         }
                     }
                     if (loadedPrefs != null) {
@@ -213,7 +238,7 @@ class MainViewModel(
                     }
                     next
                 }
-                alertScheduler?.syncSchedule(_state.value.enabledAlertCount > 0)
+                syncBackgroundSchedule()
                 if (configApplied && _state.value.step == Step.RESULT && _state.value.history != null) {
                     recomputeFromHistory()
                 }
@@ -331,6 +356,7 @@ class MainViewModel(
                 step = targetStep,
                 enteredResultDirectly = openResultImmediately,
                 showAlertsSheet = false,
+                showPositionsSheet = false,
                 query = "",
                 searching = false,
                 rawSearchResults = freshCatalog,
@@ -743,7 +769,9 @@ class MainViewModel(
 
     fun refresh() {
         val sym = _state.value.selectedSymbol ?: return
-        memoryCache.remove(SymbolCatalog.normalizeSymbol(sym.symbol))
+        synchronized(memoryCache) {
+            memoryCache.remove(SymbolCatalog.normalizeSymbol(sym.symbol))
+        }
         loadHistory(sym.symbol, forceRefresh = true)
     }
 
@@ -766,8 +794,12 @@ class MainViewModel(
         }
     }
 
-    /** 시스템 뒤로가기 처리. 알림·스크리너 패널이 열려 있으면 먼저 닫고, 즐겨찾기/스크리너 직행이면 Step 1로 복귀한다. */
+    /** 시스템 뒤로가기 처리. 추적·알림·스크리너 패널이 열려 있으면 먼저 닫고, 즐겨찾기/스크리너 직행이면 Step 1로 복귀한다. */
     fun navigateBack(): Boolean {
+        if (_state.value.showPositionsSheet) {
+            closePositionsSheet()
+            return true
+        }
         if (_state.value.showAlertsSheet) {
             closeAlertsSheet()
             return true
@@ -924,6 +956,7 @@ class MainViewModel(
             cur.copy(
                 showScreenerSheet = true,
                 showAlertsSheet = false,
+                showPositionsSheet = false,
                 screenerUniverse = universe,
                 screenerHorizonDays = h,
             )
@@ -965,7 +998,9 @@ class MainViewModel(
         val normKey = SymbolCatalog.normalizeSymbol(item.symbol)
         screenerFetchResultCache[item.symbol]?.let { cachedFetch ->
             if (!cachedFetch.stale) {
-                memoryCache[normKey] = MemoryCacheEntry(cachedFetch, nowMillis())
+                synchronized(memoryCache) {
+                    memoryCache[normKey] = MemoryCacheEntry(cachedFetch, nowMillis())
+                }
             }
         }
         closeScreener()
@@ -1152,7 +1187,9 @@ class MainViewModel(
                 }
                 if (seq != benchmarkSeq) return@launch
                 if (!benchFetch.stale) {
-                    memoryCache[benchSym] = MemoryCacheEntry(benchFetch, nowMillis())
+                    synchronized(memoryCache) {
+                        memoryCache[benchSym] = MemoryCacheEntry(benchFetch, nowMillis())
+                    }
                 }
                 val latestHist = _state.value.history ?: hist
                 val updated = withContext(computeDispatcher) {
@@ -1284,7 +1321,7 @@ class MainViewModel(
     }
 
     fun openAlertsSheet() {
-        _state.update { it.copy(showAlertsSheet = true, alertCheckStatus = null) }
+        _state.update { it.copy(showAlertsSheet = true, showPositionsSheet = false, alertCheckStatus = null) }
     }
 
     fun closeAlertsSheet() {
@@ -1355,8 +1392,13 @@ class MainViewModel(
         }
     }
 
-    private fun persistAlerts(snapshot: List<AlertRule>) {
-        alertScheduler?.syncSchedule(snapshot.any { it.enabled })
+    private fun syncBackgroundSchedule() {
+        val cur = _state.value
+        alertScheduler?.syncSchedule(cur.enabledAlertCount > 0 || cur.enabledPositionMonitorCount > 0)
+    }
+
+    private fun persistAlerts(@Suppress("UNUSED_PARAMETER") snapshot: List<AlertRule>) {
+        syncBackgroundSchedule()
         val store = alertStore ?: return
         viewModelScope.launch {
             initJob?.join()
@@ -1366,10 +1408,313 @@ class MainViewModel(
         }
     }
 
-    private fun readFreshMemoryCache(normKey: String): FetchResult? {
-        val entry = memoryCache[normKey] ?: return null
+    // ── 가상 보유('지금 샀다고 가정하기') 매일 추적 & 유지 점검 ──
+
+    /**
+     * 현재 보고 있는 Step 3 종목을 '지금 샀다고 가정'해 1탭으로 추적 목록에 등록한다.
+     * 진입 당시 가격·목표%·보유기간·지표·과거 평균/최악 낙폭(MAE)·추세 상태를 스냅샷한다.
+     */
+    fun trackCurrentAsBought(
+        horizonDays: Int? = null,
+        customEntryPrice: Double? = null,
+    ): TrackedPosition? {
+        val cur = _state.value
+        val sym = cur.selectedSymbol ?: return null
+        val analysis = cur.analysis ?: return null
+        val hist = cur.history ?: return null
+        val targetH = horizonDays?.takeIf { d -> analysis.horizons.any { it.horizonDays == d } }
+            ?: cur.diagnosticsHorizonDays?.takeIf { d -> analysis.horizons.any { it.horizonDays == d } }
+            ?: analysis.horizons.last().horizonDays
+
+        val entrySummary = ResultFormatters.formatTodaySummary(analysis.today, analysis.indicators)
+        val created = PositionMonitor.createSnapshot(
+            symbol = sym,
+            analysis = analysis,
+            diagnostics = cur.diagnostics,
+            horizonDays = targetH,
+            entrySummary = entrySummary,
+            customEntryPrice = customEntryPrice,
+            createdAtMillis = nowMillis(),
+        )
+        val eval = PositionMonitor.evaluate(created, hist.candles, ResultFormatters::formatTodaySummary)
+        val ready = if (eval != null) {
+            created.copy(
+                lastCheckedDate = eval.asOf,
+                lastStatus = eval.status,
+                lastReturnPct = eval.returnPct,
+                lastHeadline = eval.headline,
+            )
+        } else created
+
+        userChangedPositions = true
+        _state.update { s ->
+            val nextList = (listOf(ready) + s.trackedPositions.filterNot { it.id == ready.id }).take(20)
+            val nextEvals = if (eval != null) s.positionEvaluations + (ready.id to eval) else s.positionEvaluations
+            s.copy(
+                trackedPositions = nextList,
+                positionEvaluations = nextEvals,
+            )
+        }
+        persistPositions()
+        return ready
+    }
+
+    /** 매수가·목표%·보유기간 수정(이미 보유 중인 실제 평단가로 맞추고 싶을 때). */
+    fun updateTrackedPosition(
+        id: String,
+        entryPrice: Double,
+        targetPct: Double,
+        horizonDays: Int,
+    ): Boolean {
+        if (!entryPrice.isFinite() || entryPrice <= 0.0) return false
+        if (!targetPct.isFinite() || targetPct !in Presets.MIN_TARGET_PCT..Presets.MAX_TARGET_PCT) return false
+        if (horizonDays !in Analyzer.MIN_HORIZON_DAYS..Analyzer.MAX_HORIZON_DAYS) return false
+
+        val cur = _state.value
+        val existing = cur.trackedPositions.firstOrNull { it.id == id } ?: return false
+        val updatedBase = existing.copy(
+            entryPrice = entryPrice,
+            targetPct = targetPct,
+            horizonDays = horizonDays,
+            lastNotifiedDate = null,
+            lastNotifiedStatus = null,
+        )
+        val normKey = SymbolCatalog.normalizeSymbol(existing.symbol.symbol)
+        val cachedCandles = readFreshMemoryCache(normKey)?.candles
+            ?: screenerCandleCache[existing.symbol.symbol]
+            ?: if (cur.selectedSymbol?.symbol.equals(existing.symbol.symbol, ignoreCase = true)) cur.history?.candles else null
+
+        val eval = cachedCandles?.let {
+            PositionMonitor.evaluate(updatedBase, it, ResultFormatters::formatTodaySummary)
+        }
+        val finalPos = if (eval != null) {
+            updatedBase.copy(
+                lastCheckedDate = eval.asOf,
+                lastStatus = eval.status,
+                lastReturnPct = eval.returnPct,
+                lastHeadline = eval.headline,
+            )
+        } else updatedBase
+
+        userChangedPositions = true
+        _state.update { s ->
+            val nextList = s.trackedPositions.map { if (it.id == id) finalPos else it }
+            val nextEvals = if (eval != null) s.positionEvaluations + (id to eval) else s.positionEvaluations - id
+            s.copy(
+                trackedPositions = nextList,
+                positionEvaluations = nextEvals,
+            )
+        }
+        persistPositions()
+        if (eval == null && _state.value.showPositionsSheet) {
+            checkPositionsNow(forceRefresh = false)
+        }
+        return true
+    }
+
+    fun togglePositionDailyMonitor(id: String) {
+        userChangedPositions = true
+        _state.update { cur ->
+            val next = cur.trackedPositions.map {
+                if (it.id == id) it.copy(dailyMonitorEnabled = !it.dailyMonitorEnabled) else it
+            }
+            cur.copy(trackedPositions = next)
+        }
+        persistPositions()
+    }
+
+    fun removeTrackedPosition(id: String) {
+        userChangedPositions = true
+        removedPositionIds.add(id)
+        _state.update { cur ->
+            cur.copy(
+                trackedPositions = cur.trackedPositions.filterNot { it.id == id },
+                positionEvaluations = cur.positionEvaluations - id,
+            )
+        }
+        persistPositions()
+    }
+
+    fun openPositionsSheet() {
+        _state.update {
+            it.copy(
+                showPositionsSheet = true,
+                showAlertsSheet = false,
+                showScreenerSheet = false,
+                positionCheckStatus = null,
+            )
+        }
+        val cur = _state.value
+        val needsEval = cur.trackedPositions.any { it.id !in cur.positionEvaluations }
+        if (cur.trackedPositions.isNotEmpty() && needsEval && !cur.checkingPositions) {
+            checkPositionsNow(forceRefresh = false)
+        }
+    }
+
+    fun closePositionsSheet() {
+        _state.update { it.copy(showPositionsSheet = false, positionCheckStatus = null) }
+    }
+
+    fun openPositionSymbol(position: TrackedPosition) {
+        closePositionsSheet()
+        selectSymbol(position.symbol, openResultImmediately = true)
+    }
+
+    /** 등록된 가상 보유 포지션 전체를 최신 일봉으로 일괄 점검해 목표 도달·흐름 이탈·유지 체크를 갱신한다. */
+    fun checkPositionsNow(
+        forceRefresh: Boolean = true,
+        onTriggered: (List<TriggeredPositionAlert>) -> Unit = {},
+    ) {
+        val snapshot = _state.value.trackedPositions
+        if (snapshot.isEmpty()) {
+            _state.update { it.copy(positionCheckStatus = "추적 중인 가상 보유 종목이 없어요.") }
+            return
+        }
+        cancelTokenOffMain(positionCheckToken)
+        positionCheckJob?.cancel()
+        val token = CancelToken()
+        positionCheckToken = token
+        _state.update { it.copy(checkingPositions = true, positionCheckStatus = null) }
+
+        positionCheckJob = viewModelScope.launch {
+            try {
+                initJob?.join()
+                val currentList = _state.value.trackedPositions
+                if (currentList.isEmpty()) {
+                    _state.update { it.copy(checkingPositions = false) }
+                    return@launch
+                }
+
+                val bySymbol = currentList.groupBy { SymbolCatalog.normalizeSymbol(it.symbol.symbol) }
+                val fetchedByNorm = ConcurrentHashMap<String, FetchResult>()
+                val failed = ArrayList<String>()
+
+                val sem = Semaphore(4)
+                coroutineScope {
+                    bySymbol.keys.map { normSym ->
+                        async(ioDispatcher) {
+                            sem.withPermit {
+                                if (token.isCancelled) return@withPermit
+                                val cached = if (!forceRefresh) readFreshMemoryCache(normSym) else null
+                                if (cached != null) {
+                                    fetchedByNorm[normSym] = cached
+                                    return@withPermit
+                                }
+                                val res = runCatching {
+                                    repository.getHistory(normSym, forceRefresh = forceRefresh, cancelToken = token)
+                                }.getOrNull()
+                                if (res != null) {
+                                    fetchedByNorm[normSym] = res
+                                    if (!res.stale) {
+                                        synchronized(memoryCache) {
+                                            memoryCache[normSym] = MemoryCacheEntry(res, nowMillis())
+                                        }
+                                    }
+                                } else {
+                                    synchronized(failed) { failed.add(normSym) }
+                                }
+                            }
+                        }
+                    }.awaitAll()
+                }
+                if (token.isCancelled) return@launch
+
+                val evaluated = withContext(computeDispatcher) {
+                    val evals = LinkedHashMap<String, PositionEvaluation>()
+                    val updatedById = HashMap<String, TrackedPosition>()
+                    val triggered = ArrayList<TriggeredPositionAlert>()
+                    for (pos in currentList) {
+                        val normSym = SymbolCatalog.normalizeSymbol(pos.symbol.symbol)
+                        val hist = fetchedByNorm[normSym] ?: continue
+                        val eval = PositionMonitor.evaluate(
+                            position = pos,
+                            rawCandles = hist.candles,
+                            summaryBuilder = ResultFormatters::formatTodaySummary,
+                        ) ?: continue
+                        evals[pos.id] = eval
+                        val shouldNotify = PositionMonitor.shouldNotifyNow(pos, eval)
+                        val upd = pos.copy(
+                            lastCheckedDate = eval.asOf,
+                            lastStatus = eval.status,
+                            lastReturnPct = eval.returnPct,
+                            lastHeadline = eval.headline,
+                            lastNotifiedDate = if (shouldNotify) eval.asOf else pos.lastNotifiedDate,
+                            lastNotifiedStatus = if (shouldNotify) eval.status else pos.lastNotifiedStatus,
+                        )
+                        updatedById[pos.id] = upd
+                        if (shouldNotify) {
+                            triggered.add(TriggeredPositionAlert(upd, eval))
+                        }
+                    }
+                    Triple(evals, updatedById, triggered)
+                }
+
+                val (evalMap, updatedById, triggered) = evaluated
+                val latestList = _state.value.trackedPositions.map { updatedById[it.id] ?: it }
+                val targetHits = evalMap.values.count { it.status == PositionStatus.TARGET_REACHED }
+                val flowBroken = evalMap.values.count { it.status == PositionStatus.FLOW_CHANGED }
+                val watchCount = evalMap.values.count { it.status == PositionStatus.WATCH_CLOSELY }
+
+                val msg = buildString {
+                    when {
+                        evalMap.isEmpty() -> append("네트워크를 확인해 주세요")
+                        targetHits > 0 && flowBroken > 0 ->
+                            append("점검 완료 · 🎯 목표 달성 ${targetHits}건 · 🚨 흐름 이탈 ${flowBroken}건")
+                        targetHits > 0 ->
+                            append("점검 완료 · 🎯 목표 달성 ${targetHits}건!")
+                        flowBroken > 0 ->
+                            append("점검 완료 · 🚨 흐름 이탈 ${flowBroken}건 확인 필요")
+                        watchCount > 0 ->
+                            append("점검 완료 · ⚠️ 주의 관찰 ${watchCount}건")
+                        else ->
+                            append("점검 완료 · ${evalMap.size}종목 모두 예상 흐름 유지 중")
+                    }
+                    if (failed.isNotEmpty()) append(" (${failed.size}개 종목 조회 실패)")
+                }
+
+                _state.update { cur ->
+                    cur.copy(
+                        checkingPositions = false,
+                        trackedPositions = latestList,
+                        positionEvaluations = cur.positionEvaluations + evalMap,
+                        positionCheckStatus = msg,
+                    )
+                }
+                persistPositions()
+                if (triggered.isNotEmpty()) {
+                    onTriggered(triggered)
+                }
+            } catch (e: CancellationException) {
+                cancelTokenOffMain(token)
+                throw e
+            } catch (_: RequestCancelledException) {
+                _state.update { it.copy(checkingPositions = false) }
+            } catch (e: Exception) {
+                _state.update {
+                    it.copy(
+                        checkingPositions = false,
+                        positionCheckStatus = "점검 중 오류가 발생했어요: ${e.message ?: "알 수 없는 오류"}",
+                    )
+                }
+            }
+        }
+    }
+
+    private fun persistPositions() {
+        syncBackgroundSchedule()
+        val store = positionStore ?: return
+        viewModelScope.launch {
+            initJob?.join()
+            positionMutex.withLock {
+                withContext(ioDispatcher) { store.saveAll(_state.value.trackedPositions) }
+            }
+        }
+    }
+
+    private fun readFreshMemoryCache(normKey: String): FetchResult? = synchronized(memoryCache) {
+        val entry = memoryCache[normKey] ?: return@synchronized null
         val age = nowMillis() - entry.cachedAtMillis
-        return if (age in 0..memoryCacheTtlMillis) {
+        if (age in 0..memoryCacheTtlMillis) {
             entry.result
         } else {
             memoryCache.remove(normKey)
@@ -1401,10 +1746,12 @@ class MainViewModel(
                     repository.getHistory(symbol, forceRefresh = forceRefresh, cancelToken = token)
                 }
                 if (seq != fetchSeq) return@launch
-                if (result.stale) {
-                    memoryCache.remove(normKey)
-                } else {
-                    memoryCache[normKey] = MemoryCacheEntry(result, nowMillis())
+                synchronized(memoryCache) {
+                    if (result.stale) {
+                        memoryCache.remove(normKey)
+                    } else {
+                        memoryCache[normKey] = MemoryCacheEntry(result, nowMillis())
+                    }
                 }
                 _state.update { it.copy(loadingHistory = false, history = result) }
                 if (_state.value.step == Step.RESULT) {
@@ -1482,6 +1829,20 @@ class MainViewModel(
             }.getOrNull()
         }
 
+        // 현재 보고 있는 종목이 가상 보유 추적 중이면 최신 일봉으로 유지 점검 상태를 즉시 갱신(추가 네트워크 0회)
+        val matchingPositions = if (sym != null) {
+            cur.trackedPositions.filter { it.symbol.symbol.equals(sym.symbol, ignoreCase = true) }
+        } else emptyList()
+        val livePosEvals = if (matchingPositions.isNotEmpty()) {
+            val map = LinkedHashMap<String, PositionEvaluation>(matchingPositions.size)
+            for (pos in matchingPositions) {
+                runCatching {
+                    PositionMonitor.evaluate(pos, hist.candles, ResultFormatters::formatTodaySummary)
+                }.getOrNull()?.let { map[pos.id] = it }
+            }
+            map
+        } else emptyMap()
+
         try {
             val analysis = Analyzer.analyze(
                 rawCandles = hist.candles,
@@ -1490,12 +1851,25 @@ class MainViewModel(
                 horizonDays = cur.selectedHorizons,
                 indicators = cur.selectedIndicators,
             )
-            _state.update {
-                it.copy(
+            _state.update { s ->
+                val nextPositions = if (livePosEvals.isEmpty()) s.trackedPositions else s.trackedPositions.map { pos ->
+                    val ev = livePosEvals[pos.id]
+                    if (ev != null) {
+                        pos.copy(
+                            lastCheckedDate = ev.asOf,
+                            lastStatus = ev.status,
+                            lastReturnPct = ev.returnPct,
+                            lastHeadline = ev.headline,
+                        )
+                    } else pos
+                }
+                s.copy(
                     analysis = analysis,
                     diagnostics = diagnostics,
                     fitnessReport = fitnessReport,
                     diagnosticsHorizonDays = diagH,
+                    trackedPositions = nextPositions,
+                    positionEvaluations = if (livePosEvals.isEmpty()) s.positionEvaluations else s.positionEvaluations + livePosEvals,
                     errorMessage = null,
                     errorKind = null,
                 )
@@ -1506,27 +1880,32 @@ class MainViewModel(
                 e.emptyWindow -> ErrorKind.EMPTY_WINDOW
                 else -> ErrorKind.INSUFFICIENT_HISTORY
             }
-            _state.update {
-                it.copy(
+            _state.update { s ->
+                s.copy(
                     analysis = null,
                     diagnostics = diagnostics,
                     fitnessReport = fitnessReport,
                     diagnosticsHorizonDays = diagH,
+                    positionEvaluations = if (livePosEvals.isEmpty()) s.positionEvaluations else s.positionEvaluations + livePosEvals,
                     errorMessage = e.message,
                     errorKind = kind,
                 )
             }
         } catch (e: Exception) {
-            _state.update {
-                it.copy(
+            _state.update { s ->
+                s.copy(
                     analysis = null,
                     diagnostics = diagnostics,
                     fitnessReport = fitnessReport,
                     diagnosticsHorizonDays = diagH,
+                    positionEvaluations = if (livePosEvals.isEmpty()) s.positionEvaluations else s.positionEvaluations + livePosEvals,
                     errorMessage = "분석 계산 중 오류가 발생했어요: ${e.message ?: "알 수 없는 오류"}",
                     errorKind = ErrorKind.NETWORK,
                 )
             }
+        }
+        if (livePosEvals.isNotEmpty()) {
+            persistPositions()
         }
         if (_state.value.step == Step.RESULT && _state.value.resultTab == ResultTab.DIAGNOSTICS) {
             ensureBenchmarkLoaded(hist)
@@ -1579,6 +1958,7 @@ class MainViewModel(
         private val recentStore: RecentSymbolsStore,
         private val prefsStore: UserPrefsStore,
         private val alertStore: AlertStore? = null,
+        private val positionStore: PositionStore? = null,
         private val alertScheduler: AlertScheduleBridge? = null,
     ) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
@@ -1592,6 +1972,7 @@ class MainViewModel(
                 prefsStore = prefsStore,
                 alertStore = alertStore,
                 alertScheduler = alertScheduler,
+                positionStore = positionStore,
             ) as T
         }
     }

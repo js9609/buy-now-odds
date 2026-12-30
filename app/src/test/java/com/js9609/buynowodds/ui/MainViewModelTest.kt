@@ -681,5 +681,65 @@ class MainViewModelTest {
         assertEquals(targetSet, vm.state.value.analysis!!.indicators)
         assertEquals(targetSet, prefsStore.load().indicators)
     }
+
+    @Test fun trackCurrentAsBoughtPersistsSchedulesChecksAndEdits() = runTest(testDispatcher) {
+        val http = object : HttpClient {
+            override fun get(url: String, cancelToken: CancelToken?): String = yahooSeriesJson(days = 320)
+        }
+        val posStore = com.js9609.buynowodds.data.PositionStore(tempFolder.newFile("vm_positions.tsv"))
+        var lastScheduled: Boolean? = null
+        val scheduler = object : com.js9609.buynowodds.alerts.AlertScheduleBridge {
+            override fun syncSchedule(hasEnabledAlerts: Boolean) {
+                lastScheduled = hasEnabledAlerts
+            }
+        }
+        val vm = MainViewModel(
+            repository = PriceRepository(http),
+            positionStore = posStore,
+            alertScheduler = scheduler,
+            ioDispatcher = testDispatcher,
+            computeDispatcher = testDispatcher,
+            searchDebounceMs = 0L,
+        )
+        advanceUntilIdle()
+
+        vm.selectSymbol(SymbolItem("AAPL", "애플", Market.US), openResultImmediately = true)
+        advanceUntilIdle()
+
+        // 1탭 지금 샀다고 가정하기 등록
+        val created = vm.trackCurrentAsBought()
+        advanceUntilIdle()
+        assertNotNull(created)
+        assertEquals(1, vm.state.value.trackedPositions.size)
+        assertNotNull(vm.state.value.positionEvaluations[created!!.id])
+        assertEquals(true, lastScheduled)
+        assertEquals(1, posStore.load().size)
+
+        // 매수가를 현재가보다 낮게 수정하면 목표 달성으로 즉시 재계산
+        val currentClose = vm.state.value.analysis!!.today.close
+        val lowerEntry = currentClose / 1.12
+        assertTrue(vm.updateTrackedPosition(created.id, entryPrice = lowerEntry, targetPct = 5.0, horizonDays = 21))
+        advanceUntilIdle()
+        val updatedEval = vm.state.value.positionEvaluations[created.id]!!
+        assertEquals(com.js9609.buynowodds.domain.PositionStatus.TARGET_REACHED, updatedEval.status)
+
+        // 추적 오버레이 열기 -> 전체 점검 -> 뒤로가기로 닫기
+        vm.openPositionsSheet()
+        assertTrue(vm.state.value.showPositionsSheet)
+        vm.checkPositionsNow(forceRefresh = true)
+        advanceUntilIdle()
+        assertFalse(vm.state.value.checkingPositions)
+        assertNotNull(vm.state.value.positionCheckStatus)
+        assertTrue(vm.navigateBack())
+        assertFalse(vm.state.value.showPositionsSheet)
+
+        // 추적 종료 시 스케줄 해제 및 저장소 반영
+        vm.removeTrackedPosition(created.id)
+        advanceUntilIdle()
+        assertTrue(vm.state.value.trackedPositions.isEmpty())
+        assertEquals(false, lastScheduled)
+        assertTrue(posStore.load().isEmpty())
+    }
 }
+
 

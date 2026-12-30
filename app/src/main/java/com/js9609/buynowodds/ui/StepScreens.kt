@@ -135,12 +135,22 @@ fun BuyNowOddsApp(
                 canGoResult = state.selectedSymbol != null && state.canSubmitTarget,
                 enabledAlertCount = state.enabledAlertCount,
                 showingAlerts = state.showAlertsSheet,
+                trackedPositionCount = state.trackedPositions.size,
+                attentionPositionCount = state.attentionPositionCount,
+                showingPositions = state.showPositionsSheet,
                 onSelectStep = {
                     vm.closeAlertsSheet()
+                    vm.closePositionsSheet()
                     vm.closeScreener()
                     vm.goToStep(it)
                 },
+                onTogglePositions = {
+                    vm.closeAlertsSheet()
+                    vm.closeScreener()
+                    if (state.showPositionsSheet) vm.closePositionsSheet() else vm.openPositionsSheet()
+                },
                 onToggleAlerts = {
+                    vm.closePositionsSheet()
                     vm.closeScreener()
                     if (state.showAlertsSheet) vm.closeAlertsSheet() else vm.openAlertsSheet()
                 },
@@ -155,6 +165,7 @@ fun BuyNowOddsApp(
                 .imePadding(),
         ) {
             when {
+                state.showPositionsSheet -> PositionsOverlayScreen(state = state, vm = vm)
                 state.showAlertsSheet -> AlertsOverlayScreen(state = state, vm = vm)
                 state.showScreenerSheet -> MarketScreenerScreen(state = state, vm = vm)
                 else -> when (state.step) {
@@ -174,9 +185,14 @@ private fun StepIndicatorBar(
     canGoResult: Boolean,
     enabledAlertCount: Int,
     showingAlerts: Boolean,
+    trackedPositionCount: Int,
+    attentionPositionCount: Int,
+    showingPositions: Boolean,
     onSelectStep: (Step) -> Unit,
+    onTogglePositions: () -> Unit,
     onToggleAlerts: () -> Unit,
 ) {
+    val oddsColors = LocalOddsColors.current
     Surface(tonalElevation = 2.dp) {
         Column(
             modifier = Modifier
@@ -194,27 +210,72 @@ private fun StepIndicatorBar(
                     style = MaterialTheme.typography.titleLarge,
                     fontWeight = FontWeight.Bold,
                 )
-                Surface(
-                    shape = RoundedCornerShape(16.dp),
-                    color = if (showingAlerts || enabledAlertCount > 0) MaterialTheme.colorScheme.primaryContainer
-                    else MaterialTheme.colorScheme.surfaceVariant,
-                    modifier = Modifier
-                        .heightIn(min = 34.dp)
-                        .clip(RoundedCornerShape(16.dp))
-                        .clickable(onClick = onToggleAlerts),
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Box(
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                        contentAlignment = Alignment.Center,
+                    val posBg = when {
+                        showingPositions -> MaterialTheme.colorScheme.primary
+                        attentionPositionCount > 0 -> oddsColors.warningContainer
+                        trackedPositionCount > 0 -> MaterialTheme.colorScheme.primaryContainer
+                        else -> MaterialTheme.colorScheme.surfaceVariant
+                    }
+                    val posFg = when {
+                        showingPositions -> MaterialTheme.colorScheme.onPrimary
+                        attentionPositionCount > 0 -> oddsColors.warning
+                        trackedPositionCount > 0 -> MaterialTheme.colorScheme.onPrimaryContainer
+                        else -> MaterialTheme.colorScheme.onSurfaceVariant
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(16.dp),
+                        color = posBg,
+                        modifier = Modifier
+                            .heightIn(min = 34.dp)
+                            .clip(RoundedCornerShape(16.dp))
+                            .clickable(onClick = onTogglePositions),
                     ) {
-                        Text(
-                            text = if (enabledAlertCount > 0) "🔔 알림 $enabledAlertCount" else "🔔 알림",
-                            style = MaterialTheme.typography.labelMedium,
-                            fontWeight = FontWeight.SemiBold,
-                            color = if (showingAlerts || enabledAlertCount > 0) MaterialTheme.colorScheme.onPrimaryContainer
-                            else MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                        )
+                        Box(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = if (trackedPositionCount > 0) "📌 추적 $trackedPositionCount" else "📌 추적",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = posFg,
+                                maxLines = 1,
+                            )
+                        }
+                    }
+
+                    Surface(
+                        shape = RoundedCornerShape(16.dp),
+                        color = when {
+                            showingAlerts -> MaterialTheme.colorScheme.primary
+                            enabledAlertCount > 0 -> MaterialTheme.colorScheme.primaryContainer
+                            else -> MaterialTheme.colorScheme.surfaceVariant
+                        },
+                        modifier = Modifier
+                            .heightIn(min = 34.dp)
+                            .clip(RoundedCornerShape(16.dp))
+                            .clickable(onClick = onToggleAlerts),
+                    ) {
+                        Box(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = if (enabledAlertCount > 0) "🔔 알림 $enabledAlertCount" else "🔔 알림",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = when {
+                                    showingAlerts -> MaterialTheme.colorScheme.onPrimary
+                                    enabledAlertCount > 0 -> MaterialTheme.colorScheme.onPrimaryContainer
+                                    else -> MaterialTheme.colorScheme.onSurfaceVariant
+                                },
+                                maxLines = 1,
+                            )
+                        }
                     }
                 }
             }
@@ -224,7 +285,7 @@ private fun StepIndicatorBar(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Step.entries.forEach { step ->
-                    val active = !showingAlerts && step == current
+                    val active = !showingAlerts && !showingPositions && step == current
                     val enabled = when (step) {
                         Step.SYMBOL -> true
                         Step.CONFIG -> canGoConfig
@@ -388,6 +449,15 @@ private fun SymbolSelectScreen(state: UiState, vm: MainViewModel) {
                                 }
                             }
                         }
+                    }
+                }
+                if (state.trackedPositions.isNotEmpty()) {
+                    item(key = "tracked_positions_home_section") {
+                        HomeTrackedPositionsCard(
+                            positions = state.trackedPositions,
+                            evaluations = state.positionEvaluations,
+                            onOpenPositions = vm::openPositionsSheet,
+                        )
                     }
                 }
             }
@@ -1538,11 +1608,21 @@ private fun ResultScreen(state: UiState, vm: MainViewModel) {
                 )
             }
             state.analysis != null -> {
+                val tracked = state.positionForSymbol(symbol.symbol)
+                val trackedEval = tracked?.let { state.positionEvaluations[it.id] }
+                val trackHorizon = state.diagnosticsHorizonDays?.takeIf { d ->
+                    state.analysis.horizons.any { it.horizonDays == d }
+                } ?: state.analysis.horizons.last().horizonDays
                 AnalysisContent(
                     symbol = symbol,
                     analysis = state.analysis,
                     fetch = state.history,
+                    tracked = tracked,
+                    trackedEval = trackedEval,
+                    trackHorizonDays = trackHorizon,
                     nextWiderMonths = nextMonths,
+                    onTrackNow = { vm.trackCurrentAsBought(horizonDays = trackHorizon) },
+                    onOpenPositions = vm::openPositionsSheet,
                     onWidenPeriod = { nextMonths?.let(vm::selectMonths) },
                     onOpenDiagnostics = { days ->
                         vm.selectDiagnosticsHorizon(days)
@@ -1562,7 +1642,12 @@ private fun AnalysisContent(
     symbol: SymbolItem,
     analysis: Analysis,
     fetch: FetchResult?,
+    tracked: com.js9609.buynowodds.domain.TrackedPosition?,
+    trackedEval: com.js9609.buynowodds.domain.PositionEvaluation?,
+    trackHorizonDays: Int,
     nextWiderMonths: Int?,
+    onTrackNow: () -> Unit,
+    onOpenPositions: () -> Unit,
     onWidenPeriod: () -> Unit,
     onOpenDiagnostics: (Int) -> Unit,
 ) {
@@ -1593,6 +1678,15 @@ private fun AnalysisContent(
                 color = MaterialTheme.colorScheme.onPrimaryContainer,
             )
         }
+
+        ResultTrackPositionStrip(
+            tracked = tracked,
+            evaluation = trackedEval,
+            horizonDays = trackHorizonDays,
+            targetPct = analysis.targetPct,
+            onTrackNow = onTrackNow,
+            onOpenMonitor = onOpenPositions,
+        )
 
         analysis.horizons.forEach { stats ->
             HorizonCard(

@@ -12,8 +12,11 @@ import com.js9609.buynowodds.domain.EtfBenchmarkStat
 import com.js9609.buynowodds.domain.IndicatorFitnessReport
 import com.js9609.buynowodds.domain.IndicatorType
 import com.js9609.buynowodds.domain.OptimizationReport
+import com.js9609.buynowodds.domain.PositionEvaluation
+import com.js9609.buynowodds.domain.PositionStatus
 import com.js9609.buynowodds.domain.ScreenerReport
 import com.js9609.buynowodds.domain.StockDiagnostics
+import com.js9609.buynowodds.domain.TrackedPosition
 
 enum class Step(val index: Int, val label: String) {
     SYMBOL(1, "종목"),
@@ -93,6 +96,12 @@ data class UiState(
     val showAlertsSheet: Boolean = false,
     val checkingAlerts: Boolean = false,
     val alertCheckStatus: String? = null,
+    // 가상 보유('지금 샀다고 가정하기') 매일 추적 & 유지 점검
+    val trackedPositions: List<TrackedPosition> = emptyList(),
+    val positionEvaluations: Map<String, PositionEvaluation> = emptyMap(),
+    val showPositionsSheet: Boolean = false,
+    val checkingPositions: Boolean = false,
+    val positionCheckStatus: String? = null,
     // Top 30 시장 스크리너 & 대표 ETF 비교
     val showScreenerSheet: Boolean = false,
     val screenerUniverse: ScreenerUniverse = ScreenerUniverse.KR_TOP30,
@@ -116,6 +125,18 @@ data class UiState(
 
     val enabledAlertCount: Int
         get() = alertRules.count { it.enabled }
+
+    val enabledPositionMonitorCount: Int
+        get() = trackedPositions.count { it.dailyMonitorEnabled }
+
+    val attentionPositionCount: Int
+        get() = trackedPositions.count { pos ->
+            val st = positionEvaluations[pos.id]?.status ?: pos.lastStatus
+            st == PositionStatus.TARGET_REACHED || st == PositionStatus.FLOW_CHANGED
+        }
+
+    fun positionForSymbol(symbol: String): TrackedPosition? =
+        trackedPositions.firstOrNull { it.symbol.symbol.equals(symbol, ignoreCase = true) }
 
     fun isAlertRegistered(id: String): Boolean =
         alertRules.any { it.id == id }
