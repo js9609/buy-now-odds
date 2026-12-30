@@ -740,6 +740,119 @@ class MainViewModelTest {
         assertEquals(false, lastScheduled)
         assertTrue(posStore.load().isEmpty())
     }
+
+    @Test fun geminiSettingsAiOpinionAndPeerComparisonUseSessionCache() = runTest(testDispatcher) {
+        var priceCalls = 0
+        val http = object : HttpClient {
+            override fun get(url: String, cancelToken: CancelToken?): String {
+                priceCalls++
+                return yahooSeriesJson(days = 320)
+            }
+        }
+        var geminiCalls = 0
+        val fakeGeminiHttp = object : com.js9609.buynowodds.data.GeminiHttpClient {
+            override fun postJson(
+                url: String,
+                apiKey: String,
+                jsonBody: String,
+                cancelToken: CancelToken?,
+            ): com.js9609.buynowodds.data.GeminiHttpResponse {
+                geminiCalls++
+                val text = if (jsonBody.contains("businessSummary")) {
+                    """
+                    {
+                      "businessSummary": "메모리 반도체 제조 기업",
+                      "peers": [
+                        {"name": "SK하이닉스", "ticker": "000660.KS", "market": "KR", "similarityReason": "HBM·DRAM 핵심 경쟁사"},
+                        {"name": "마이크론", "ticker": "MU", "market": "US", "similarityReason": "글로벌 DRAM 메모리 경쟁사"}
+                      ]
+                    }
+                    """.trimIndent()
+                } else {
+                    """
+                    {
+                      "stanceTag": "통계 참고",
+                      "headline": "상승 추세 유지 · 변동성 확인 필요",
+                      "summary": "과거 유사 구간이 양호하지만 표본과 낙폭을 함께 보셔야 해요.",
+                      "positives": ["정배열 유지"],
+                      "risks": ["보유 중 흔들림 유의"],
+                      "checkpoints": ["실적 일정 확인"],
+                      "indicatorTip": "이평선과 RSI를 함께 참고하세요."
+                    }
+                    """.trimIndent()
+                }
+                val wrapped = org.json.JSONObject().put(
+                    "candidates",
+                    org.json.JSONArray().put(
+                        org.json.JSONObject().put(
+                            "content",
+                            org.json.JSONObject().put("parts", org.json.JSONArray().put(org.json.JSONObject().put("text", text))),
+                        ),
+                    ),
+                ).toString()
+                return com.js9609.buynowodds.data.GeminiHttpResponse(200, wrapped)
+            }
+        }
+        val settingsStore = com.js9609.buynowodds.data.GeminiSettingsStore(tempFolder.newFile("vm_gemini.json"))
+        val vm = MainViewModel(
+            repository = PriceRepository(http),
+            geminiSettingsStore = settingsStore,
+            geminiClient = com.js9609.buynowodds.data.GeminiClient(fakeGeminiHttp),
+            ioDispatcher = testDispatcher,
+            computeDispatcher = testDispatcher,
+            searchDebounceMs = 0L,
+        )
+        advanceUntilIdle()
+
+        vm.selectSymbol(SymbolItem("005930.KS", "삼성전자", Market.KR), openResultImmediately = true)
+        advanceUntilIdle()
+
+        // 키 미설정 상태에서 AI 의견 요청 -> 설정 화면으로 바로 안내
+        vm.requestAiOpinion()
+        assertTrue(vm.state.value.showSettingsSheet)
+        assertEquals(0, geminiCalls)
+
+        // 키 저장 후 닫기
+        vm.saveGeminiSettings("AIzaTestKey99999", "gemini-2.5-flash")
+        advanceUntilIdle()
+        assertEquals("AIzaTestKey99999", settingsStore.load().apiKey)
+        assertTrue(vm.navigateBack())
+        assertFalse(vm.state.value.showSettingsSheet)
+
+        // AI 종합 의견 요청 -> 1회 호출 + 동일 조건 재요청 시 캐시 적중(추가 호출 0회)
+        vm.requestAiOpinion()
+        advanceUntilIdle()
+        assertNotNull(vm.state.value.aiOpinion)
+        assertEquals(1, geminiCalls)
+        vm.requestAiOpinion()
+        advanceUntilIdle()
+        assertEquals(1, geminiCalls)
+
+        // 유사 사업(코스피·나스닥) 비교 요청 -> Gemini 1회 + 피어 시세 조회 후 3종목(현재+2피어) 비교
+        vm.requestPeerComparison()
+        advanceUntilIdle()
+        val peerReport = vm.state.value.peerComparison
+        assertNotNull(peerReport)
+        assertEquals(3, peerReport!!.rows.size)
+        assertEquals(2, geminiCalls)
+        val priceCallsAfterPeers = priceCalls
+
+        // 목표% 변경 -> Gemini 및 시세 추가 호출 0회로 비교표 자동 재계산
+        vm.selectTargetPreset(10.0)
+        advanceUntilIdle()
+        assertEquals(2, geminiCalls)
+        assertEquals(priceCallsAfterPeers, priceCalls)
+        assertEquals(10.0, vm.state.value.peerComparison!!.targetPct, 1e-6)
+
+        // 피어 종목 탭 -> 캐시 물려받아 추가 시세 호출 0회로 Step 3 직행
+        val muRow = peerReport.rows.first { it.symbol.symbol == "MU" }
+        vm.selectPeerSymbol(muRow.symbol)
+        advanceUntilIdle()
+        assertEquals("MU", vm.state.value.selectedSymbol?.symbol)
+        assertEquals(Step.RESULT, vm.state.value.step)
+        assertEquals(priceCallsAfterPeers, priceCalls)
+    }
 }
+
 
 

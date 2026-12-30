@@ -138,21 +138,32 @@ fun BuyNowOddsApp(
                 trackedPositionCount = state.trackedPositions.size,
                 attentionPositionCount = state.attentionPositionCount,
                 showingPositions = state.showPositionsSheet,
+                hasGeminiKey = state.geminiSettings.hasApiKey,
+                showingSettings = state.showSettingsSheet,
                 onSelectStep = {
+                    vm.closeSettingsSheet()
                     vm.closeAlertsSheet()
                     vm.closePositionsSheet()
                     vm.closeScreener()
                     vm.goToStep(it)
                 },
                 onTogglePositions = {
+                    vm.closeSettingsSheet()
                     vm.closeAlertsSheet()
                     vm.closeScreener()
                     if (state.showPositionsSheet) vm.closePositionsSheet() else vm.openPositionsSheet()
                 },
                 onToggleAlerts = {
+                    vm.closeSettingsSheet()
                     vm.closePositionsSheet()
                     vm.closeScreener()
                     if (state.showAlertsSheet) vm.closeAlertsSheet() else vm.openAlertsSheet()
+                },
+                onToggleSettings = {
+                    vm.closeAlertsSheet()
+                    vm.closePositionsSheet()
+                    vm.closeScreener()
+                    if (state.showSettingsSheet) vm.closeSettingsSheet() else vm.openSettingsSheet()
                 },
             )
         },
@@ -165,6 +176,7 @@ fun BuyNowOddsApp(
                 .imePadding(),
         ) {
             when {
+                state.showSettingsSheet -> SettingsOverlayScreen(state = state, vm = vm)
                 state.showPositionsSheet -> PositionsOverlayScreen(state = state, vm = vm)
                 state.showAlertsSheet -> AlertsOverlayScreen(state = state, vm = vm)
                 state.showScreenerSheet -> MarketScreenerScreen(state = state, vm = vm)
@@ -188,9 +200,12 @@ private fun StepIndicatorBar(
     trackedPositionCount: Int,
     attentionPositionCount: Int,
     showingPositions: Boolean,
+    hasGeminiKey: Boolean,
+    showingSettings: Boolean,
     onSelectStep: (Step) -> Unit,
     onTogglePositions: () -> Unit,
     onToggleAlerts: () -> Unit,
+    onToggleSettings: () -> Unit,
 ) {
     val oddsColors = LocalOddsColors.current
     Surface(tonalElevation = 2.dp) {
@@ -209,9 +224,10 @@ private fun StepIndicatorBar(
                     text = "지금 사면?",
                     style = MaterialTheme.typography.titleLarge,
                     fontWeight = FontWeight.Bold,
+                    maxLines = 1,
                 )
                 Row(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     val posBg = when {
@@ -235,7 +251,7 @@ private fun StepIndicatorBar(
                             .clickable(onClick = onTogglePositions),
                     ) {
                         Box(
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp),
                             contentAlignment = Alignment.Center,
                         ) {
                             Text(
@@ -261,7 +277,7 @@ private fun StepIndicatorBar(
                             .clickable(onClick = onToggleAlerts),
                     ) {
                         Box(
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp),
                             contentAlignment = Alignment.Center,
                         ) {
                             Text(
@@ -277,6 +293,37 @@ private fun StepIndicatorBar(
                             )
                         }
                     }
+
+                    Surface(
+                        shape = RoundedCornerShape(16.dp),
+                        color = when {
+                            showingSettings -> MaterialTheme.colorScheme.primary
+                            hasGeminiKey -> MaterialTheme.colorScheme.primaryContainer
+                            else -> MaterialTheme.colorScheme.surfaceVariant
+                        },
+                        modifier = Modifier
+                            .heightIn(min = 34.dp)
+                            .clip(RoundedCornerShape(16.dp))
+                            .clickable(onClick = onToggleSettings)
+                            .semantics { contentDescription = "Gemini AI 설정" },
+                    ) {
+                        Box(
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = if (hasGeminiKey) "⚙️ AI" else "⚙️",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = when {
+                                    showingSettings -> MaterialTheme.colorScheme.onPrimary
+                                    hasGeminiKey -> MaterialTheme.colorScheme.onPrimaryContainer
+                                    else -> MaterialTheme.colorScheme.onSurfaceVariant
+                                },
+                                maxLines = 1,
+                            )
+                        }
+                    }
                 }
             }
             Spacer(Modifier.height(8.dp))
@@ -285,7 +332,7 @@ private fun StepIndicatorBar(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Step.entries.forEach { step ->
-                    val active = !showingAlerts && !showingPositions && step == current
+                    val active = !showingAlerts && !showingPositions && !showingSettings && step == current
                     val enabled = when (step) {
                         Step.SYMBOL -> true
                         Step.CONFIG -> canGoConfig
@@ -1628,6 +1675,9 @@ private fun ResultScreen(state: UiState, vm: MainViewModel) {
                         vm.selectDiagnosticsHorizon(days)
                         vm.selectResultTab(ResultTab.DIAGNOSTICS)
                     },
+                    aiAndPeerSlot = {
+                        AiAndPeerSection(symbol = symbol, state = state, vm = vm)
+                    },
                 )
             }
         }
@@ -1650,6 +1700,7 @@ private fun AnalysisContent(
     onOpenPositions: () -> Unit,
     onWidenPeriod: () -> Unit,
     onOpenDiagnostics: (Int) -> Unit,
+    aiAndPeerSlot: @Composable () -> Unit,
 ) {
     val oddsColors = LocalOddsColors.current
     val looseMessage = remember(analysis) { formatLooseCriteria(analysis) }
@@ -1702,6 +1753,8 @@ private fun AnalysisContent(
                 onOpenDiagnostics = { onOpenDiagnostics(stats.horizonDays) },
             )
         }
+
+        aiAndPeerSlot()
 
         TodayStateCard(symbol = symbol, analysis = analysis, fetch = fetch)
     }

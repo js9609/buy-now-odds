@@ -14,6 +14,7 @@ import com.js9609.buynowodds.alerts.AlertScheduler
 import com.js9609.buynowodds.alerts.DailyAlertWorker
 import com.js9609.buynowodds.data.AlertStore
 import com.js9609.buynowodds.data.FilePriceCache
+import com.js9609.buynowodds.data.GeminiSettingsStore
 import com.js9609.buynowodds.data.PositionStore
 import com.js9609.buynowodds.data.PriceRepository
 import com.js9609.buynowodds.data.RecentSymbolsStore
@@ -37,6 +38,7 @@ class MainActivity : ComponentActivity() {
         val prefsStore = UserPrefsStore(File(filesDir, "user_prefs.tsv"))
         val alertStore = AlertStore(File(filesDir, DailyAlertWorker.ALERT_STORE_FILENAME))
         val positionStore = PositionStore(File(filesDir, DailyAlertWorker.POSITION_STORE_FILENAME))
+        val geminiSettingsStore = GeminiSettingsStore(File(filesDir, "gemini_settings.json"))
         val alertScheduler = AlertScheduler.bridge(this)
         val factory = MainViewModel.Factory(
             repository = repository,
@@ -44,6 +46,7 @@ class MainActivity : ComponentActivity() {
             prefsStore = prefsStore,
             alertStore = alertStore,
             positionStore = positionStore,
+            geminiSettingsStore = geminiSettingsStore,
             alertScheduler = alertScheduler,
         )
         val openAlertsOnLaunch = intent?.getBooleanExtra(AlertNotifier.EXTRA_OPEN_ALERTS, false) == true
@@ -62,7 +65,11 @@ class MainActivity : ComponentActivity() {
                 }
 
                 BackHandler(
-                    enabled = state.showPositionsSheet || state.showAlertsSheet || state.showScreenerSheet || state.step != Step.SYMBOL,
+                    enabled = state.showSettingsSheet ||
+                        state.showPositionsSheet ||
+                        state.showAlertsSheet ||
+                        state.showScreenerSheet ||
+                        state.step != Step.SYMBOL,
                 ) {
                     vm.navigateBack()
                 }

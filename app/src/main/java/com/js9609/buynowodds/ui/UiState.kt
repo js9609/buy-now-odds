@@ -2,16 +2,19 @@ package com.js9609.buynowodds.ui
 
 import com.js9609.buynowodds.data.AlertRule
 import com.js9609.buynowodds.data.FetchResult
+import com.js9609.buynowodds.data.GeminiSettings
 import com.js9609.buynowodds.data.Market
 import com.js9609.buynowodds.data.ScreenerUniverse
 import com.js9609.buynowodds.data.SymbolCatalog
 import com.js9609.buynowodds.data.SymbolItem
+import com.js9609.buynowodds.domain.AiStockOpinion
 import com.js9609.buynowodds.domain.Analysis
 import com.js9609.buynowodds.domain.Analyzer
 import com.js9609.buynowodds.domain.EtfBenchmarkStat
 import com.js9609.buynowodds.domain.IndicatorFitnessReport
 import com.js9609.buynowodds.domain.IndicatorType
 import com.js9609.buynowodds.domain.OptimizationReport
+import com.js9609.buynowodds.domain.PeerComparisonReport
 import com.js9609.buynowodds.domain.PositionEvaluation
 import com.js9609.buynowodds.domain.PositionStatus
 import com.js9609.buynowodds.domain.ScreenerReport
@@ -111,6 +114,19 @@ data class UiState(
     val screenerProgressTotal: Int = 0,
     val screenerCurrentName: String = "",
     val screenerReport: ScreenerReport? = null,
+    // Gemini AI 설정 · 종합 브리핑 · 유사 사업 피어 비교
+    val geminiSettings: GeminiSettings = GeminiSettings(),
+    val showSettingsSheet: Boolean = false,
+    val testingGeminiKey: Boolean = false,
+    val geminiTestMessage: String? = null,
+    val geminiTestSuccess: Boolean? = null,
+    val loadingAiOpinion: Boolean = false,
+    val aiOpinion: AiStockOpinion? = null,
+    val aiOpinionError: String? = null,
+    val loadingPeerComparison: Boolean = false,
+    val peerProgressText: String = "",
+    val peerComparison: PeerComparisonReport? = null,
+    val peerComparisonError: String? = null,
 ) {
     val isCustomTargetIncomplete: Boolean
         get() = customTargetInput.trim().let {

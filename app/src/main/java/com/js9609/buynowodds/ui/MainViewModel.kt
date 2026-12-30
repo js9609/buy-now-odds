@@ -10,6 +10,10 @@ import com.js9609.buynowodds.data.AlertStore
 import com.js9609.buynowodds.data.CancelToken
 import com.js9609.buynowodds.data.DataFetchException
 import com.js9609.buynowodds.data.FetchResult
+import com.js9609.buynowodds.data.GeminiClient
+import com.js9609.buynowodds.data.GeminiException
+import com.js9609.buynowodds.data.GeminiSettings
+import com.js9609.buynowodds.data.GeminiSettingsStore
 import com.js9609.buynowodds.data.Market
 import com.js9609.buynowodds.data.MarketUniverses
 import com.js9609.buynowodds.data.PositionStore
@@ -23,6 +27,10 @@ import com.js9609.buynowodds.data.TriggeredAlert
 import com.js9609.buynowodds.data.TriggeredPositionAlert
 import com.js9609.buynowodds.data.UserPrefs
 import com.js9609.buynowodds.data.UserPrefsStore
+import com.js9609.buynowodds.domain.AiAdvisor
+import com.js9609.buynowodds.domain.AiPeerCandidate
+import com.js9609.buynowodds.domain.AiPeerSuggestion
+import com.js9609.buynowodds.domain.AiStockOpinion
 import com.js9609.buynowodds.domain.Analyzer
 import com.js9609.buynowodds.domain.Candle
 import com.js9609.buynowodds.domain.IndicatorFitness
@@ -65,6 +73,8 @@ class MainViewModel(
     private val alertStore: AlertStore? = null,
     private val alertScheduler: AlertScheduleBridge? = null,
     private val positionStore: PositionStore? = null,
+    private val geminiSettingsStore: GeminiSettingsStore? = null,
+    private val geminiClient: GeminiClient = GeminiClient(),
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val computeDispatcher: CoroutineDispatcher = Dispatchers.Default,
     private val searchDebounceMs: Long = 300L,
@@ -73,6 +83,12 @@ class MainViewModel(
 ) : ViewModel() {
 
     private data class MemoryCacheEntry(val result: FetchResult, val cachedAtMillis: Long)
+    private data class CachedPeerSet(
+        val suggestion: AiPeerSuggestion,
+        val verifiedPeers: List<Pair<AiPeerCandidate, SymbolItem>>,
+        val failedPeers: List<String>,
+        val model: String,
+    )
 
     private val _state = MutableStateFlow(UiState())
     val state: StateFlow<UiState> = _state.asStateFlow()
@@ -87,9 +103,12 @@ class MainViewModel(
     private val recentMutex = Mutex()
     private val alertMutex = Mutex()
     private val positionMutex = Mutex()
+    private val geminiMutex = Mutex()
 
     private val screenerCandleCache = ConcurrentHashMap<String, List<Candle>>()
     private val screenerFetchResultCache = ConcurrentHashMap<String, FetchResult>()
+    private val aiOpinionCache = ConcurrentHashMap<String, AiStockOpinion>()
+    private val aiPeerCache = ConcurrentHashMap<String, CachedPeerSet>()
 
     private var initJob: Job? = null
     private var searchJob: Job? = null
@@ -107,12 +126,20 @@ class MainViewModel(
     private var alertCheckToken: CancelToken? = null
     private var positionCheckJob: Job? = null
     private var positionCheckToken: CancelToken? = null
+    private var geminiTestJob: Job? = null
+    private var geminiTestToken: CancelToken? = null
+    private var aiOpinionJob: Job? = null
+    private var aiOpinionToken: CancelToken? = null
+    private var peerJob: Job? = null
+    private var peerToken: CancelToken? = null
     private var fetchSeq = 0L
     private var recentSeq = 0L
     private var optimizeSeq = 0L
     private var benchmarkSeq = 0L
     private var etfBenchSeq = 0L
     private var screenerSeq = 0L
+    private var aiOpinionSeq = 0L
+    private var peerSeq = 0L
 
     private var userChangedMonths = false
     private var userChangedTarget = false
@@ -121,6 +148,7 @@ class MainViewModel(
     private var userChangedFavorites = false
     private var userChangedAlerts = false
     private var userChangedPositions = false
+    private var userChangedGeminiSettings = false
     private val removedAlertIds = HashSet<String>()
     private val removedPositionIds = HashSet<String>()
 
@@ -143,16 +171,20 @@ class MainViewModel(
         cancelTokenOffMain(screenerToken)
         cancelTokenOffMain(alertCheckToken)
         cancelTokenOffMain(positionCheckToken)
+        cancelTokenOffMain(geminiTestToken)
+        cancelTokenOffMain(aiOpinionToken)
+        cancelTokenOffMain(peerToken)
         super.onCleared()
     }
 
     init {
-        if (recentStore != null || prefsStore != null || alertStore != null || positionStore != null) {
+        if (recentStore != null || prefsStore != null || alertStore != null || positionStore != null || geminiSettingsStore != null) {
             initJob = viewModelScope.launch {
                 val loadedRecent = recentStore?.let { withContext(ioDispatcher) { it.load() } }
                 val loadedPrefs = prefsStore?.let { withContext(ioDispatcher) { it.load() } }
                 val loadedAlerts = alertStore?.let { withContext(ioDispatcher) { it.load() } }
                 val loadedPositions = positionStore?.let { withContext(ioDispatcher) { it.load() } }
+                val loadedGemini = geminiSettingsStore?.let { withContext(ioDispatcher) { it.load() } }
                 var configApplied = false
                 _state.update { cur ->
                     var next = cur
@@ -180,6 +212,9 @@ class MainViewModel(
                             }).take(20)
                             next = next.copy(trackedPositions = merged)
                         }
+                    }
+                    if (loadedGemini != null && !userChangedGeminiSettings) {
+                        next = next.copy(geminiSettings = loadedGemini)
                     }
                     if (loadedPrefs != null) {
                         if (!userChangedFavorites) {
@@ -324,10 +359,20 @@ class MainViewModel(
         etfBenchToken = null
         etfBenchJob?.cancel()
         etfBenchJob = null
+        cancelTokenOffMain(aiOpinionToken)
+        aiOpinionToken = null
+        aiOpinionJob?.cancel()
+        aiOpinionJob = null
+        cancelTokenOffMain(peerToken)
+        peerToken = null
+        peerJob?.cancel()
+        peerJob = null
         ++fetchSeq
         ++optimizeSeq
         ++benchmarkSeq
         ++etfBenchSeq
+        ++aiOpinionSeq
+        ++peerSeq
         _state.update {
             it.copy(
                 resultTab = ResultTab.TODAY,
@@ -337,6 +382,13 @@ class MainViewModel(
                 diagnosticsHorizonDays = null,
                 etfBenchmarks = emptyList(),
                 loadingEtfBenchmarks = false,
+                loadingAiOpinion = false,
+                aiOpinion = null,
+                aiOpinionError = null,
+                loadingPeerComparison = false,
+                peerProgressText = "",
+                peerComparison = null,
+                peerComparisonError = null,
             )
         }
 
@@ -357,6 +409,7 @@ class MainViewModel(
                 enteredResultDirectly = openResultImmediately,
                 showAlertsSheet = false,
                 showPositionsSheet = false,
+                showSettingsSheet = false,
                 query = "",
                 searching = false,
                 rawSearchResults = freshCatalog,
@@ -794,8 +847,12 @@ class MainViewModel(
         }
     }
 
-    /** 시스템 뒤로가기 처리. 추적·알림·스크리너 패널이 열려 있으면 먼저 닫고, 즐겨찾기/스크리너 직행이면 Step 1로 복귀한다. */
+    /** 시스템 뒤로가기 처리. 설정·추적·알림·스크리너 패널이 열려 있으면 먼저 닫고, 즐겨찾기/스크리너 직행이면 Step 1로 복귀한다. */
     fun navigateBack(): Boolean {
+        if (_state.value.showSettingsSheet) {
+            closeSettingsSheet()
+            return true
+        }
         if (_state.value.showPositionsSheet) {
             closePositionsSheet()
             return true
@@ -957,6 +1014,7 @@ class MainViewModel(
                 showScreenerSheet = true,
                 showAlertsSheet = false,
                 showPositionsSheet = false,
+                showSettingsSheet = false,
                 screenerUniverse = universe,
                 screenerHorizonDays = h,
             )
@@ -1321,7 +1379,14 @@ class MainViewModel(
     }
 
     fun openAlertsSheet() {
-        _state.update { it.copy(showAlertsSheet = true, showPositionsSheet = false, alertCheckStatus = null) }
+        _state.update {
+            it.copy(
+                showAlertsSheet = true,
+                showPositionsSheet = false,
+                showSettingsSheet = false,
+                alertCheckStatus = null,
+            )
+        }
     }
 
     fun closeAlertsSheet() {
@@ -1541,6 +1606,7 @@ class MainViewModel(
                 showPositionsSheet = true,
                 showAlertsSheet = false,
                 showScreenerSheet = false,
+                showSettingsSheet = false,
                 positionCheckStatus = null,
             )
         }
@@ -1707,6 +1773,469 @@ class MainViewModel(
             initJob?.join()
             positionMutex.withLock {
                 withContext(ioDispatcher) { store.saveAll(_state.value.trackedPositions) }
+            }
+        }
+    }
+
+    // ── Gemini API 설정 · AI 종합 브리핑 · 유사 사업(코스피·나스닥) 피어 비교 ──
+
+    fun openSettingsSheet() {
+        _state.update {
+            it.copy(
+                showSettingsSheet = true,
+                showAlertsSheet = false,
+                showPositionsSheet = false,
+                showScreenerSheet = false,
+                geminiTestMessage = null,
+                geminiTestSuccess = null,
+            )
+        }
+    }
+
+    fun closeSettingsSheet() {
+        cancelTokenOffMain(geminiTestToken)
+        geminiTestToken = null
+        geminiTestJob?.cancel()
+        geminiTestJob = null
+        _state.update {
+            it.copy(
+                showSettingsSheet = false,
+                testingGeminiKey = false,
+                geminiTestMessage = null,
+                geminiTestSuccess = null,
+            )
+        }
+    }
+
+    fun saveGeminiSettings(apiKey: String, model: String) {
+        val clean = GeminiSettings(
+            apiKey = apiKey.trim(),
+            model = model.trim().ifBlank { com.js9609.buynowodds.data.GeminiModels.DEFAULT_MODEL },
+        )
+        userChangedGeminiSettings = true
+        _state.update {
+            it.copy(
+                geminiSettings = clean,
+                geminiTestMessage = if (clean.hasApiKey) "저장 완료 · 연결 테스트로 키를 확인해 보세요." else "API 키가 삭제되었어요.",
+                geminiTestSuccess = if (clean.hasApiKey) true else null,
+                aiOpinionError = null,
+                peerComparisonError = null,
+            )
+        }
+        persistGeminiSettings(clean)
+    }
+
+    fun clearGeminiApiKey() {
+        val curModel = _state.value.geminiSettings.model
+        saveGeminiSettings(apiKey = "", model = curModel)
+    }
+
+    fun testGeminiConnection(apiKey: String, model: String) {
+        val cleanKey = apiKey.trim()
+        val cleanModel = model.trim().ifBlank { com.js9609.buynowodds.data.GeminiModels.DEFAULT_MODEL }
+        if (cleanKey.isEmpty()) {
+            _state.update {
+                it.copy(
+                    testingGeminiKey = false,
+                    geminiTestMessage = "먼저 Gemini API 키를 입력해 주세요.",
+                    geminiTestSuccess = false,
+                )
+            }
+            return
+        }
+        cancelTokenOffMain(geminiTestToken)
+        geminiTestJob?.cancel()
+        val token = CancelToken()
+        geminiTestToken = token
+        _state.update { it.copy(testingGeminiKey = true, geminiTestMessage = null, geminiTestSuccess = null) }
+        geminiTestJob = viewModelScope.launch {
+            try {
+                val msg = withContext(ioDispatcher) {
+                    geminiClient.testConnection(apiKey = cleanKey, model = cleanModel, cancelToken = token)
+                }
+                if (token.isCancelled) return@launch
+                // 연결 테스트 성공 시 입력한 키·모델도 자동 저장해 재입력 번거로움 제거
+                val clean = GeminiSettings(apiKey = cleanKey, model = cleanModel)
+                userChangedGeminiSettings = true
+                _state.update {
+                    it.copy(
+                        geminiSettings = clean,
+                        testingGeminiKey = false,
+                        geminiTestMessage = msg,
+                        geminiTestSuccess = true,
+                        aiOpinionError = null,
+                        peerComparisonError = null,
+                    )
+                }
+                persistGeminiSettings(clean)
+            } catch (e: CancellationException) {
+                cancelTokenOffMain(token)
+                throw e
+            } catch (_: RequestCancelledException) {
+                _state.update { it.copy(testingGeminiKey = false) }
+            } catch (e: GeminiException) {
+                _state.update {
+                    it.copy(
+                        testingGeminiKey = false,
+                        geminiTestMessage = e.message,
+                        geminiTestSuccess = false,
+                    )
+                }
+            } catch (e: Exception) {
+                _state.update {
+                    it.copy(
+                        testingGeminiKey = false,
+                        geminiTestMessage = "연결 확인 중 오류가 발생했어요: ${e.message ?: "알 수 없는 오류"}",
+                        geminiTestSuccess = false,
+                    )
+                }
+            }
+        }
+    }
+
+    /**
+     * 현재 종목의 모든 계산 지표(확률·손익비·MAE·52주·RS·ETF·적합도·대가 합의)를
+     * Gemini에 전달해 한국어 종합 브리핑을 생성한다. 동일 종목/기준일/조건은 세션 캐시 재사용.
+     */
+    fun requestAiOpinion(forceRefresh: Boolean = false) {
+        val cur = _state.value
+        val sym = cur.selectedSymbol ?: return
+        val analysis = cur.analysis ?: return
+        if (!cur.geminiSettings.hasApiKey) {
+            openSettingsSheet()
+            return
+        }
+
+        val model = cur.geminiSettings.model
+        val apiKey = cur.geminiSettings.apiKey
+        val cacheKey = buildString {
+            append(SymbolCatalog.normalizeSymbol(sym.symbol))
+            append('|').append(analysis.asOf)
+            append('|').append(analysis.months)
+            append('|').append(formatCleanDouble(analysis.targetPct))
+            append('|').append(analysis.horizons.joinToString(",") { it.horizonDays.toString() })
+            append('|').append(IndicatorType.ordered(analysis.indicators).joinToString(",") { it.name })
+            append('|').append(model)
+        }
+        if (!forceRefresh) {
+            aiOpinionCache[cacheKey]?.let { cached ->
+                _state.update { it.copy(aiOpinion = cached, aiOpinionError = null, loadingAiOpinion = false) }
+                return
+            }
+        }
+
+        cancelTokenOffMain(aiOpinionToken)
+        aiOpinionJob?.cancel()
+        val seq = ++aiOpinionSeq
+        val token = CancelToken()
+        aiOpinionToken = token
+        _state.update { it.copy(loadingAiOpinion = true, aiOpinionError = null) }
+
+        val prompt = AiAdvisor.buildOpinionPrompt(
+            symbol = sym,
+            analysis = analysis,
+            diagnostics = cur.diagnostics,
+            fitness = cur.fitnessReport,
+            etfBenchmarks = cur.etfBenchmarks,
+            optimization = cur.optimizationReport,
+        )
+
+        aiOpinionJob = viewModelScope.launch {
+            try {
+                val opinion = withContext(ioDispatcher) {
+                    geminiClient.generateStockOpinion(
+                        apiKey = apiKey,
+                        model = model,
+                        symbol = sym.symbol,
+                        asOf = analysis.asOf,
+                        prompt = prompt,
+                        cancelToken = token,
+                    )
+                }
+                if (seq != aiOpinionSeq) return@launch
+                aiOpinionCache[cacheKey] = opinion
+                _state.update {
+                    it.copy(
+                        loadingAiOpinion = false,
+                        aiOpinion = opinion,
+                        aiOpinionError = null,
+                    )
+                }
+            } catch (e: CancellationException) {
+                cancelTokenOffMain(token)
+                throw e
+            } catch (_: RequestCancelledException) {
+                if (seq == aiOpinionSeq) _state.update { it.copy(loadingAiOpinion = false) }
+            } catch (e: GeminiException) {
+                if (seq != aiOpinionSeq) return@launch
+                _state.update { it.copy(loadingAiOpinion = false, aiOpinionError = e.message) }
+            } catch (e: Exception) {
+                if (seq != aiOpinionSeq) return@launch
+                _state.update {
+                    it.copy(
+                        loadingAiOpinion = false,
+                        aiOpinionError = "AI 종합 브리핑 생성 중 오류가 발생했어요: ${e.message ?: "알 수 없는 오류"}",
+                    )
+                }
+            }
+        }
+    }
+
+    /**
+     * Gemini가 현재 종목과 유사한 사업을 영위하는 코스피·나스닥 피어 후보를 고르고,
+     * 앱이 실존 티커 검증 + 일봉 조회 후 동일 목표·보유기간·지표로 직접 확률 비교표를 만든다.
+     */
+    fun requestPeerComparison(forceRefresh: Boolean = false) {
+        val cur = _state.value
+        val sym = cur.selectedSymbol ?: return
+        val hist = cur.history ?: return
+        if (!cur.geminiSettings.hasApiKey) {
+            openSettingsSheet()
+            return
+        }
+
+        val model = cur.geminiSettings.model
+        val apiKey = cur.geminiSettings.apiKey
+        val normSym = SymbolCatalog.normalizeSymbol(sym.symbol)
+        val peerCacheKey = "$normSym|$model"
+        val horizonDays = cur.diagnosticsHorizonDays?.takeIf { it in cur.selectedHorizons }
+            ?: cur.selectedHorizons.lastOrNull()
+            ?: Analyzer.MONTH
+
+        if (!forceRefresh) {
+            val cached = aiPeerCache[peerCacheKey]
+            if (cached != null && cached.verifiedPeers.all { screenerCandleCache.containsKey(it.second.symbol) }) {
+                recomputePeerComparisonFromCache(sym, hist, cached, horizonDays)
+                return
+            }
+        }
+
+        cancelTokenOffMain(peerToken)
+        peerJob?.cancel()
+        val seq = ++peerSeq
+        val token = CancelToken()
+        peerToken = token
+        _state.update {
+            it.copy(
+                loadingPeerComparison = true,
+                peerProgressText = "Gemini가 ${sym.name}의 동종 업계(코스피·나스닥) 종목을 찾는 중...",
+                peerComparisonError = null,
+            )
+        }
+
+        peerJob = viewModelScope.launch {
+            try {
+                val suggestion = withContext(ioDispatcher) {
+                    geminiClient.suggestSimilarPeers(
+                        apiKey = apiKey,
+                        model = model,
+                        symbol = sym,
+                        cancelToken = token,
+                    )
+                }
+                if (seq != peerSeq) return@launch
+                if (suggestion.peers.isEmpty()) {
+                    _state.update {
+                        it.copy(
+                            loadingPeerComparison = false,
+                            peerProgressText = "",
+                            peerComparisonError = "유사 사업 종목 후보를 찾지 못했어요. 다시 시도해 주세요.",
+                        )
+                    }
+                    return@launch
+                }
+
+                _state.update {
+                    it.copy(peerProgressText = "유사 종목 ${suggestion.peers.size}개 시세 검증 및 동일 조건 분석 중...")
+                }
+
+                val verified = ArrayList<Pair<AiPeerCandidate, Pair<SymbolItem, List<Candle>>>>()
+                val failed = ArrayList<String>()
+                val sem = Semaphore(4)
+
+                val resolved = coroutineScope {
+                    suggestion.peers.map { cand ->
+                        async(ioDispatcher) {
+                            sem.withPermit {
+                                if (token.isCancelled || seq != peerSeq) return@withPermit null
+                                resolveAndFetchPeer(cand, token)
+                            }
+                        }
+                    }.awaitAll()
+                }
+                if (seq != peerSeq) return@launch
+
+                for (idx in suggestion.peers.indices) {
+                    val cand = suggestion.peers[idx]
+                    val pair = resolved[idx]
+                    if (pair != null) {
+                        verified.add(cand to pair)
+                    } else {
+                        failed.add("${cand.name}(${cand.ticker})")
+                    }
+                }
+
+                val cachedSet = CachedPeerSet(
+                    suggestion = suggestion,
+                    verifiedPeers = verified.map { it.first to it.second.first },
+                    failedPeers = failed,
+                    model = model,
+                )
+                aiPeerCache[peerCacheKey] = cachedSet
+
+                val latest = _state.value
+                val latestH = latest.diagnosticsHorizonDays?.takeIf { it in latest.selectedHorizons }
+                    ?: latest.selectedHorizons.lastOrNull()
+                    ?: horizonDays
+                val report = withContext(computeDispatcher) {
+                    AiAdvisor.rankPeers(
+                        targetSymbol = sym,
+                        targetCandles = hist.candles,
+                        businessSummary = suggestion.businessSummary,
+                        model = model,
+                        verifiedPeers = verified,
+                        failedPeers = failed,
+                        months = latest.months,
+                        horizonDays = latestH,
+                        targetPct = latest.targetPct,
+                        indicators = latest.selectedIndicators,
+                        summaryBuilder = ResultFormatters::formatTodaySummary,
+                    )
+                }
+                if (seq != peerSeq) return@launch
+                _state.update {
+                    it.copy(
+                        loadingPeerComparison = false,
+                        peerProgressText = "",
+                        peerComparison = report,
+                        peerComparisonError = null,
+                    )
+                }
+            } catch (e: CancellationException) {
+                cancelTokenOffMain(token)
+                throw e
+            } catch (_: RequestCancelledException) {
+                if (seq == peerSeq) _state.update { it.copy(loadingPeerComparison = false, peerProgressText = "") }
+            } catch (e: GeminiException) {
+                if (seq != peerSeq) return@launch
+                _state.update {
+                    it.copy(
+                        loadingPeerComparison = false,
+                        peerProgressText = "",
+                        peerComparisonError = e.message,
+                    )
+                }
+            } catch (e: Exception) {
+                if (seq != peerSeq) return@launch
+                _state.update {
+                    it.copy(
+                        loadingPeerComparison = false,
+                        peerProgressText = "",
+                        peerComparisonError = "유사 종목 비교 중 오류가 발생했어요: ${e.message ?: "알 수 없는 오류"}",
+                    )
+                }
+            }
+        }
+    }
+
+    /** 피어 비교표에서 종목을 탭하면 이미 불러온 시세를 물려받아 0ms로 해당 종목 상세 분석을 연다. */
+    fun selectPeerSymbol(item: SymbolItem) {
+        val normKey = SymbolCatalog.normalizeSymbol(item.symbol)
+        screenerFetchResultCache[item.symbol]?.let { cachedFetch ->
+            if (!cachedFetch.stale) {
+                synchronized(memoryCache) {
+                    memoryCache[normKey] = MemoryCacheEntry(cachedFetch, nowMillis())
+                }
+            }
+        }
+        selectSymbol(item, openResultImmediately = true)
+    }
+
+    private fun resolveAndFetchPeer(
+        cand: AiPeerCandidate,
+        token: CancelToken,
+    ): Pair<SymbolItem, List<Candle>>? {
+        val tryTickers = ArrayList<String>(3)
+        val norm = SymbolCatalog.normalizeSymbol(cand.ticker)
+        tryTickers.add(norm)
+        if (cand.market == Market.KR) {
+            if (norm.endsWith(".KS")) tryTickers.add(norm.removeSuffix(".KS") + ".KQ")
+            else if (norm.endsWith(".KQ")) tryTickers.add(norm.removeSuffix(".KQ") + ".KS")
+        }
+
+        for (t in tryTickers.distinct()) {
+            if (token.isCancelled) return null
+            screenerCandleCache[t]?.let { cached ->
+                val symItem = SymbolItem(t, cand.name, cand.market)
+                return symItem to cached
+            }
+            val fetched = runCatching {
+                repository.getHistory(t, forceRefresh = false, cancelToken = token)
+            }.getOrNull()
+            if (fetched != null && fetched.candles.size >= 40) {
+                screenerCandleCache[t] = fetched.candles
+                if (!fetched.stale) screenerFetchResultCache[t] = fetched
+                return SymbolItem(t, cand.name, cand.market) to fetched.candles
+            }
+        }
+
+        // 티커 직접 조회 실패 시 종목명 검색으로 실제 상장 티커 보정(할루시네이션 티커 방어)
+        if (token.isCancelled) return null
+        val searched = runCatching { repository.searchSymbols(cand.name, token) }.getOrNull().orEmpty()
+        val bestMatch = searched.firstOrNull { it.market == cand.market } ?: searched.firstOrNull()
+        if (bestMatch != null) {
+            val fetched = runCatching {
+                repository.getHistory(bestMatch.symbol, forceRefresh = false, cancelToken = token)
+            }.getOrNull()
+            if (fetched != null && fetched.candles.size >= 40) {
+                screenerCandleCache[bestMatch.symbol] = fetched.candles
+                if (!fetched.stale) screenerFetchResultCache[bestMatch.symbol] = fetched
+                return bestMatch to fetched.candles
+            }
+        }
+        return null
+    }
+
+    private fun recomputePeerComparisonFromCache(
+        sym: SymbolItem,
+        hist: FetchResult,
+        cached: CachedPeerSet,
+        horizonDays: Int,
+    ) {
+        val cur = _state.value
+        val verifiedWithCandles = cached.verifiedPeers.mapNotNull { (cand, peerSym) ->
+            val candles = screenerCandleCache[peerSym.symbol] ?: return@mapNotNull null
+            cand to (peerSym to candles)
+        }
+        val report = AiAdvisor.rankPeers(
+            targetSymbol = sym,
+            targetCandles = hist.candles,
+            businessSummary = cached.suggestion.businessSummary,
+            model = cached.model,
+            verifiedPeers = verifiedWithCandles,
+            failedPeers = cached.failedPeers,
+            months = cur.months,
+            horizonDays = horizonDays,
+            targetPct = cur.targetPct,
+            indicators = cur.selectedIndicators,
+            summaryBuilder = ResultFormatters::formatTodaySummary,
+        )
+        _state.update {
+            it.copy(
+                loadingPeerComparison = false,
+                peerProgressText = "",
+                peerComparison = report,
+                peerComparisonError = null,
+            )
+        }
+    }
+
+    private fun persistGeminiSettings(settings: GeminiSettings) {
+        val store = geminiSettingsStore ?: return
+        viewModelScope.launch {
+            initJob?.join()
+            geminiMutex.withLock {
+                withContext(ioDispatcher) { store.save(settings) }
             }
         }
     }
@@ -1907,6 +2436,32 @@ class MainViewModel(
         if (livePosEvals.isNotEmpty()) {
             persistPositions()
         }
+        // 기간·목표·보유기간·지표 변경 시 AI 브리핑 캐시 동기화 및 이미 열려있는 유사 피어 비교표 0ms 재계산
+        val latestState = _state.value
+        if (sym != null && latestState.analysis != null) {
+            val a = latestState.analysis
+            val model = latestState.geminiSettings.model
+            val opinionKey = buildString {
+                append(SymbolCatalog.normalizeSymbol(sym.symbol))
+                append('|').append(a.asOf)
+                append('|').append(a.months)
+                append('|').append(formatCleanDouble(a.targetPct))
+                append('|').append(a.horizons.joinToString(",") { it.horizonDays.toString() })
+                append('|').append(IndicatorType.ordered(a.indicators).joinToString(",") { it.name })
+                append('|').append(model)
+            }
+            val cachedOpinion = aiOpinionCache[opinionKey]
+            if (cachedOpinion != latestState.aiOpinion) {
+                _state.update { it.copy(aiOpinion = cachedOpinion) }
+            }
+            if (latestState.peerComparison != null && !latestState.loadingPeerComparison) {
+                val peerKey = "${SymbolCatalog.normalizeSymbol(sym.symbol)}|$model"
+                val cachedPeers = aiPeerCache[peerKey]
+                if (cachedPeers != null) {
+                    recomputePeerComparisonFromCache(sym, hist, cachedPeers, diagH)
+                }
+            }
+        }
         if (_state.value.step == Step.RESULT && _state.value.resultTab == ResultTab.DIAGNOSTICS) {
             ensureBenchmarkLoaded(hist)
             ensureEtfBenchmarksForDiagnostics()
@@ -1959,6 +2514,7 @@ class MainViewModel(
         private val prefsStore: UserPrefsStore,
         private val alertStore: AlertStore? = null,
         private val positionStore: PositionStore? = null,
+        private val geminiSettingsStore: GeminiSettingsStore? = null,
         private val alertScheduler: AlertScheduleBridge? = null,
     ) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
@@ -1973,6 +2529,7 @@ class MainViewModel(
                 alertStore = alertStore,
                 alertScheduler = alertScheduler,
                 positionStore = positionStore,
+                geminiSettingsStore = geminiSettingsStore,
             ) as T
         }
     }
